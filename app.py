@@ -3,22 +3,23 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
 from io import BytesIO
 import zipfile
 import time
 
 st.set_page_config(
-    page_title="StoreMore Clone V7",
+    page_title="StoreMore Clone V9",
     layout="wide"
 )
 
 st.title("StoreMore")
 st.subheader("Energy system modelling software")
-st.caption("V7: capacity planning optimization + 48h rolling dispatch optimization")
+st.caption("V9: capacity planning optimization + multi-storage 48h rolling dispatch")
 
 
 # =========================================================
-# 基础工具函数
+# 1. 基础工具函数
 # =========================================================
 
 def fig_to_bytes(fig):
@@ -28,6 +29,17 @@ def fig_to_bytes(fig):
     image_bytes = buffer.getvalue()
     plt.close(fig)
     return image_bytes
+
+
+def safe_name(name):
+    return (
+        str(name)
+        .replace(" ", "_")
+        .replace("-", "_")
+        .replace("/", "_")
+        .replace("(", "")
+        .replace(")", "")
+    )
 
 
 def get_table_value(df, unit_name, column_name, default_value=0.0):
@@ -46,11 +58,27 @@ def get_named_value(df, name_column, name_value, value_column, default_value=0.0
         return float(default_value)
 
 
+def build_sparse_matrix(row_entries, n_rows, n_cols):
+    rows = []
+    cols = []
+    data = []
+    for r, entries in enumerate(row_entries):
+        for c, v in entries:
+            if abs(v) > 1e-12:
+                rows.append(r)
+                cols.append(c)
+                data.append(v)
+    if n_rows == 0:
+        return None
+    return coo_matrix((data, (rows, cols)), shape=(n_rows, n_cols)).tocsr()
+
+
 # =========================================================
-# 默认时序数据生成
+# 2. 默认时序数据生成
 # =========================================================
 
-def generate_profiles(total_demand, import_price, export_price, hours=192):
+def generate_profiles(total_demand, import_price, export_price, hours=768):
+    """生成默认负荷、光伏、风电和电价数据。默认小时数满足30天滚动：30*24+24=744。"""
     rng = np.random.default_rng(1)
     t = np.arange(hours)
 
@@ -90,7 +118,7 @@ def generate_profiles(total_demand, import_price, export_price, hours=192):
 
 
 # =========================================================
-# 用户上传 CSV 读取
+# 3. 用户上传CSV读取
 # =========================================================
 
 def load_profiles_from_csv(uploaded_file, country_code, total_demand, import_price, export_price, required_hours):
@@ -126,7 +154,7 @@ def load_profiles_from_csv(uploaded_file, country_code, total_demand, import_pri
     import_price_col = find_column(["import_price", "electricity_price", "price"])
     export_price_col = find_column(["export_price"])
 
-    # 格式一：完整 profile CSV
+    # 格式一：完整profile CSV
     if demand_col is not None and solar_col is not None and wind_col is not None and import_price_col is not None:
         if len(raw) < required_hours:
             raise ValueError(
@@ -134,21 +162,12 @@ def load_profiles_from_csv(uploaded_file, country_code, total_demand, import_pri
             )
 
         profiles = pd.DataFrame()
-
-        if period_col is not None:
-            profiles["Period"] = pd.to_numeric(raw[period_col], errors="coerce")
-        else:
-            profiles["Period"] = np.arange(1, len(raw) + 1)
-
+        profiles["Period"] = pd.to_numeric(raw[period_col], errors="coerce") if period_col is not None else np.arange(1, len(raw) + 1)
         profiles["Demand"] = pd.to_numeric(raw[demand_col], errors="coerce")
         profiles["Solar CF"] = pd.to_numeric(raw[solar_col], errors="coerce")
         profiles["Wind CF"] = pd.to_numeric(raw[wind_col], errors="coerce")
         profiles["Import price"] = pd.to_numeric(raw[import_price_col], errors="coerce")
-
-        if export_price_col is not None:
-            profiles["Export price"] = pd.to_numeric(raw[export_price_col], errors="coerce")
-        else:
-            profiles["Export price"] = export_price
+        profiles["Export price"] = pd.to_numeric(raw[export_price_col], errors="coerce") if export_price_col is not None else export_price
 
         profiles = profiles.iloc[:required_hours].copy()
         profiles["Period"] = np.arange(1, required_hours + 1)
@@ -160,7 +179,7 @@ def load_profiles_from_csv(uploaded_file, country_code, total_demand, import_pri
 
         return profiles, "Using uploaded full profile CSV."
 
-    # 格式二：StoreMore 风格电价倍率 CSV，例如 period,HR
+    # 格式二：StoreMore风格电价倍率CSV，例如 period,HR
     price_col = None
     for col in raw.columns:
         if col.strip().upper() == country_code.upper():
@@ -185,13 +204,11 @@ def load_profiles_from_csv(uploaded_file, country_code, total_demand, import_pri
 
         return profiles, f"Using uploaded StoreMore-style price distribution CSV with country code {country_code}."
 
-    raise ValueError(
-        "CSV format not recognized. Please upload either a full profile CSV or a StoreMore-style price distribution CSV."
-    )
+    raise ValueError("CSV format not recognized. Please upload either a full profile CSV or a StoreMore-style price distribution CSV.")
 
 
 # =========================================================
-# 预测数据生成
+# 4. 预测数据生成
 # =========================================================
 
 def make_forecast_profiles(real_next_day, seed):
@@ -212,14 +229,85 @@ def make_forecast_profiles(real_next_day, seed):
 
 
 # =========================================================
-# V7 第一阶段：真正容量优化模型
+# 5. 储能技术解析
+# =========================================================
+
+def get_selected_storage_units(storage_selected, storage_df, capex_df, service_life):
+    """把界面勾选的储能技术转换成模型参数列表。"""
+    ui_to_table = {
+        "Li-ion storage": "Liion storage",
+        "Gravity storage": "Gravity storage",
+        "CAES": "CAES",
+        "LAES": "LAES",
+        "VRFB": "VRFB",
+        "SMES": "SMES",
+        "Flywheel storage": "Flywheel storage",
+        "Ultracapacitor": "Ultracapacitor"
+    }
+
+    service_life_safe = max(float(service_life), 1.0)
+    units = []
+
+    for ui_name, selected in storage_selected.items():
+        if not selected:
+            continue
+
+        unit_name = ui_to_table.get(ui_name, ui_name)
+
+        installed_energy = get_table_value(storage_df, unit_name, "Installed Capacity [MWh]", 0.0)
+        max_energy_invest = get_table_value(storage_df, unit_name, "Max Investment [MWh]", 0.0)
+        efficiency = get_table_value(storage_df, unit_name, "Efficiency [-]", 0.9)
+        ratio = get_table_value(storage_df, unit_name, "Storage Ratio [-]", 0.5)
+        variable_cost = get_table_value(storage_df, unit_name, "Variable Cost [EUR/MWh]", 1.0)
+        existing_power = get_table_value(storage_df, unit_name, "Input/output capacity [MW]", 0.0)
+        max_power_invest = get_table_value(storage_df, unit_name, "Maximum investment into input/output system [MW]", 0.0)
+        loss = get_table_value(storage_df, unit_name, "Hourly storage loss as a share of SOC [-]", 0.00002)
+        energy_capex_meur_per_mwh = get_named_value(capex_df, "Technology", unit_name, "Investment Cost", 1.0)
+
+        # 如果界面没有填写功率容量，按Storage Ratio自动换算。
+        if existing_power <= 0:
+            if ratio <= 1:
+                existing_power = installed_energy * ratio
+            else:
+                existing_power = installed_energy / ratio if ratio > 0 else 0.0
+
+        if max_power_invest <= 0:
+            if ratio <= 1:
+                max_power_invest = max_energy_invest * ratio
+            else:
+                max_power_invest = max_energy_invest / ratio if ratio > 0 else 0.0
+
+        # 功率系统投资成本：当前各技术统一采用0.15 M EUR/MW作为默认值。
+        # 后续可在Annual Investment Cost表中增加“xxx in out”后分别读取。
+        power_capex_meur_per_mw = 0.15
+
+        units.append({
+            "ui_name": ui_name,
+            "unit_name": unit_name,
+            "safe": safe_name(unit_name),
+            "installed_energy": installed_energy,
+            "max_energy_invest": max_energy_invest,
+            "existing_power": existing_power,
+            "max_power_invest": max_power_invest,
+            "efficiency": max(efficiency, 1e-6),
+            "ratio": ratio,
+            "variable_cost": variable_cost,
+            "loss": loss,
+            "annual_energy_capex": energy_capex_meur_per_mwh * 1_000_000 / service_life_safe,
+            "annual_power_capex": power_capex_meur_per_mw * 1_000_000 / service_life_safe
+        })
+
+    return units
+
+
+# =========================================================
+# 6. V9 第一阶段：多储能容量规划优化
 # =========================================================
 
 def solve_capacity_planning_optimization(
     planning_profiles,
     generator_df,
-    storage_df,
-    capex_df,
+    storage_units,
     fuel_df,
     service_life,
     import_export_capacity,
@@ -231,37 +319,23 @@ def solve_capacity_planning_optimization(
     max_ceep,
     optimize_capacity
 ):
-    """
-    第一阶段容量规划优化。
-
-    新增容量作为优化变量：
-    - Invest_solar
-    - Invest_wind
-    - Invest_storage_energy
-    - Invest_storage_power
-
-    同时在代表性时段内联合优化运行变量：
-    Solar, Wind, Gas, Import, Export, Charge, Discharge, SOC, Excess, Unmet
-
-    注意：为了让 Streamlit Cloud 稳定运行，当前使用代表性时段做容量优化，
-    默认取前 168 小时，并将运行成本按 8760/H 折算成年运行成本。
-    """
     if not optimize_capacity:
-        return {
+        planning_result = {
             "solar_invest": 0.0,
             "wind_invest": 0.0,
-            "storage_energy_invest": 0.0,
-            "storage_power_invest": 0.0,
             "planning_objective": 0.0,
-            "planning_status": "Capacity optimization disabled. Investments are set to zero."
-        }, None
+            "planning_status": "Capacity optimization disabled. Investments are set to zero.",
+            "planning_horizon_hours": len(planning_profiles),
+            "annual_scale": 8760 / len(planning_profiles),
+            "gas_capacity": max(get_table_value(generator_df, "PP gas", "Installed Capacity [MW]", 0.0), planning_profiles["Demand"].mean() * 0.5),
+            "storage_investments": {u["unit_name"]: {"energy": 0.0, "power": 0.0} for u in storage_units}
+        }
+        return planning_result, pd.DataFrame()
 
     H = len(planning_profiles)
+    S = len(storage_units)
     annual_scale = 8760 / H
 
-    # -------------------------
-    # 读取已有容量和投资上限
-    # -------------------------
     solar_installed = get_table_value(generator_df, "solar", "Installed Capacity [MW]", 0.0)
     wind_installed = get_table_value(generator_df, "wind", "Installed Capacity [MW]", 0.0)
     gas_installed = get_table_value(generator_df, "PP gas", "Installed Capacity [MW]", 0.0)
@@ -272,92 +346,79 @@ def solve_capacity_planning_optimization(
     solar_capex_meur_per_mw = get_table_value(generator_df, "solar", "Capital Investment Cost [M EUR/MW]", 0.56)
     wind_capex_meur_per_mw = get_table_value(generator_df, "wind", "Capital Investment Cost [M EUR/MW]", 1.10)
 
-    gas_cost = get_named_value(fuel_df, "Fuel", "Gas", "Cost", 60.0)
-    gas_co2_intensity = get_table_value(generator_df, "PP gas", "CO₂ Intensity [tCO₂/MWh]", 0.398)
-
-    liion_installed_energy = get_table_value(storage_df, "Liion storage", "Installed Capacity [MWh]", 2.0)
-    liion_max_energy_invest = get_table_value(storage_df, "Liion storage", "Max Investment [MWh]", 300.0)
-    liion_efficiency = get_table_value(storage_df, "Liion storage", "Efficiency [-]", 0.9)
-    liion_loss = get_table_value(storage_df, "Liion storage", "Hourly storage loss as a share of SOC [-]", 0.00002)
-    liion_ratio = get_table_value(storage_df, "Liion storage", "Storage Ratio [-]", 0.5)
-    liion_variable_cost = get_table_value(storage_df, "Liion storage", "Variable Cost [EUR/MWh]", 1.0)
-
-    existing_storage_power = get_table_value(storage_df, "Liion storage", "Input/output capacity [MW]", 0.0)
-    if existing_storage_power <= 0:
-        if liion_ratio <= 1:
-            existing_storage_power = liion_installed_energy * liion_ratio
-        else:
-            existing_storage_power = liion_installed_energy / liion_ratio
-
-    max_power_invest = get_table_value(storage_df, "Liion storage", "Maximum investment into input/output system [MW]", 0.0)
-    if max_power_invest <= 0:
-        if liion_ratio <= 1:
-            max_power_invest = liion_max_energy_invest * liion_ratio
-        else:
-            max_power_invest = liion_max_energy_invest / liion_ratio
-
-    storage_energy_capex_meur_per_mwh = get_named_value(capex_df, "Technology", "Liion storage", "Investment Cost", 1.042)
-    storage_power_capex_eur_per_mw = 150000.0
-
     service_life_safe = max(float(service_life), 1.0)
-
-    # 简化年化投资成本：当前 V7 先用 CAPEX / service_life。
-    # 后续 V10 可升级为 CRF 折现年化成本。
     annual_solar_capex = solar_capex_meur_per_mw * 1_000_000 / service_life_safe
     annual_wind_capex = wind_capex_meur_per_mw * 1_000_000 / service_life_safe
-    annual_storage_energy_capex = storage_energy_capex_meur_per_mwh * 1_000_000 / service_life_safe
-    annual_storage_power_capex = storage_power_capex_eur_per_mw / service_life_safe
+
+    gas_cost = get_named_value(fuel_df, "Fuel", "Gas", "Cost", 60.0)
+    gas_co2_intensity = get_table_value(generator_df, "PP gas", "CO₂ Intensity [tCO₂/MWh]", 0.398)
 
     average_load = planning_profiles["Demand"].mean()
     gas_capacity = max(gas_installed, average_load * 0.5)
 
-    # -------------------------
+    # -----------------------------
     # 变量索引
-    # 前 4 个为容量投资变量
-    # 后面为 H 个时段的运行变量
-    # -------------------------
+    # -----------------------------
     idx_inv_solar = 0
     idx_inv_wind = 1
-    idx_inv_storage_energy = 2
-    idx_inv_storage_power = 3
-    offset = 4
+    offset = 2
+
+    inv_energy_idx = {}
+    inv_power_idx = {}
+    for s, unit in enumerate(storage_units):
+        inv_energy_idx[s] = offset
+        offset += 1
+        inv_power_idx[s] = offset
+        offset += 1
 
     idx_solar = slice(offset, offset + H)
     idx_wind = slice(offset + H, offset + 2 * H)
     idx_gas = slice(offset + 2 * H, offset + 3 * H)
     idx_import = slice(offset + 3 * H, offset + 4 * H)
     idx_export = slice(offset + 4 * H, offset + 5 * H)
-    idx_charge = slice(offset + 5 * H, offset + 6 * H)
-    idx_discharge = slice(offset + 6 * H, offset + 7 * H)
-    idx_soc = slice(offset + 7 * H, offset + 8 * H)
-    idx_excess = slice(offset + 8 * H, offset + 9 * H)
-    idx_unmet = slice(offset + 9 * H, offset + 10 * H)
+    idx_excess = slice(offset + 5 * H, offset + 6 * H)
+    idx_unmet = slice(offset + 6 * H, offset + 7 * H)
+    offset = offset + 7 * H
 
-    n_var = offset + 10 * H
+    charge_idx = {}
+    discharge_idx = {}
+    soc_idx = {}
+    for s in range(S):
+        charge_idx[s] = slice(offset, offset + H)
+        offset += H
+        discharge_idx[s] = slice(offset, offset + H)
+        offset += H
+        soc_idx[s] = slice(offset, offset + H)
+        offset += H
+
+    n_var = offset
     c = np.zeros(n_var)
 
-    # 投资成本
     c[idx_inv_solar] = annual_solar_capex
     c[idx_inv_wind] = annual_wind_capex
-    c[idx_inv_storage_energy] = annual_storage_energy_capex
-    c[idx_inv_storage_power] = annual_storage_power_capex
 
-    # 运行成本，按代表性时段折算成年成本
+    for s, unit in enumerate(storage_units):
+        c[inv_energy_idx[s]] = unit["annual_energy_capex"]
+        c[inv_power_idx[s]] = unit["annual_power_capex"]
+
     c[idx_gas] = gas_cost * annual_scale
     c[idx_import] = planning_profiles["Import price"].values * annual_scale
     c[idx_export] = -0.2 * planning_profiles["Export price"].values * annual_scale
-    c[idx_charge] = liion_variable_cost * annual_scale
-    c[idx_discharge] = liion_variable_cost * annual_scale
     c[idx_excess] = 20.0 * annual_scale
     c[idx_unmet] = 100000.0 * annual_scale
+
+    for s, unit in enumerate(storage_units):
+        c[charge_idx[s]] = unit["variable_cost"] * annual_scale
+        c[discharge_idx[s]] = unit["variable_cost"] * annual_scale
 
     bounds = []
     bounds.append((0, solar_max_invest))
     bounds.append((0, wind_max_invest))
-    bounds.append((0, liion_max_energy_invest))
-    bounds.append((0, max_power_invest))
 
-    # 运行变量边界
+    for unit in storage_units:
+        bounds.append((0, unit["max_energy_invest"]))
+        bounds.append((0, unit["max_power_invest"]))
+
     for _ in range(H):
         bounds.append((0, None))  # Solar
     for _ in range(H):
@@ -369,131 +430,127 @@ def solve_capacity_planning_optimization(
     for _ in range(H):
         bounds.append((0, import_export_capacity))
     for _ in range(H):
-        bounds.append((0, None))  # Charge, upper bound linked to storage power investment
-    for _ in range(H):
-        bounds.append((0, None))  # Discharge, upper bound linked to storage power investment
-    for _ in range(H):
-        bounds.append((0, None))  # SOC, upper bound linked to storage energy investment
-    for _ in range(H):
         bounds.append((0, None))  # Excess
     for _ in range(H):
         bounds.append((0, None))  # Unmet
 
-    A_eq = []
-    b_eq = []
+    for _ in range(S):
+        for _ in range(H):
+            bounds.append((0, None))  # Charge
+        for _ in range(H):
+            bounds.append((0, None))  # Discharge
+        for _ in range(H):
+            bounds.append((0, None))  # SOC
+
+    eq_rows = []
+    eq_b = []
+    ub_rows = []
+    ub_b = []
 
     # 电力平衡
     for t in range(H):
-        row = np.zeros(n_var)
-        row[idx_solar.start + t] = 1
-        row[idx_wind.start + t] = 1
-        row[idx_gas.start + t] = 1
-        row[idx_import.start + t] = 1
-        row[idx_discharge.start + t] = 1
-        row[idx_unmet.start + t] = 1
-        row[idx_charge.start + t] = -1
-        row[idx_export.start + t] = -1
-        row[idx_excess.start + t] = -1
-        A_eq.append(row)
-        b_eq.append(planning_profiles["Demand"].iloc[t])
+        entries = [
+            (idx_solar.start + t, 1),
+            (idx_wind.start + t, 1),
+            (idx_gas.start + t, 1),
+            (idx_import.start + t, 1),
+            (idx_unmet.start + t, 1),
+            (idx_export.start + t, -1),
+            (idx_excess.start + t, -1)
+        ]
+        for s in range(S):
+            entries.append((discharge_idx[s].start + t, 1))
+            entries.append((charge_idx[s].start + t, -1))
+        eq_rows.append(entries)
+        eq_b.append(planning_profiles["Demand"].iloc[t])
 
-    # SOC 动态，初始 SOC = 0.5 * 总储能容量
-    for t in range(H):
-        row = np.zeros(n_var)
-        row[idx_soc.start + t] = 1
-        row[idx_charge.start + t] = -liion_efficiency
-        row[idx_discharge.start + t] = 1 / liion_efficiency if liion_efficiency > 0 else 1
+    # 各储能SOC动态 + 末端SOC约束
+    for s, unit in enumerate(storage_units):
+        eta = unit["efficiency"]
+        loss = unit["loss"]
+        existing_energy = unit["installed_energy"]
 
-        if t == 0:
-            row[idx_inv_storage_energy] = -0.5 * (1 - liion_loss)
-            b_value = 0.5 * liion_installed_energy * (1 - liion_loss)
-        else:
-            row[idx_soc.start + t - 1] = -(1 - liion_loss)
-            b_value = 0
+        for t in range(H):
+            entries = [
+                (soc_idx[s].start + t, 1),
+                (charge_idx[s].start + t, -eta),
+                (discharge_idx[s].start + t, 1 / eta)
+            ]
+            if t == 0:
+                entries.append((inv_energy_idx[s], -0.5 * (1 - loss)))
+                b_value = 0.5 * existing_energy * (1 - loss)
+            else:
+                entries.append((soc_idx[s].start + t - 1, -(1 - loss)))
+                b_value = 0
+            eq_rows.append(entries)
+            eq_b.append(b_value)
 
-        A_eq.append(row)
-        b_eq.append(b_value)
+        # 规划窗口末端SOC回到50%，避免容量规划过度透支储能
+        entries = [
+            (soc_idx[s].start + H - 1, 1),
+            (inv_energy_idx[s], -0.5)
+        ]
+        eq_rows.append(entries)
+        eq_b.append(0.5 * existing_energy)
 
-    # 规划窗口末端 SOC 回到 50%，避免容量规划阶段过度透支储能
-    row = np.zeros(n_var)
-    row[idx_soc.start + H - 1] = 1
-    row[idx_inv_storage_energy] = -0.5
-    A_eq.append(row)
-    b_eq.append(0.5 * liion_installed_energy)
-
-    A_ub = []
-    b_ub = []
-
-    # 光伏出力上限：Solar[t] <= solar_cf[t] * (solar_installed + Invest_solar)
+    # 光伏和风电出力上限
     for t in range(H):
         cf = planning_profiles["Solar CF"].iloc[t]
-        row = np.zeros(n_var)
-        row[idx_solar.start + t] = 1
-        row[idx_inv_solar] = -cf
-        A_ub.append(row)
-        b_ub.append(cf * solar_installed)
+        ub_rows.append([(idx_solar.start + t, 1), (idx_inv_solar, -cf)])
+        ub_b.append(cf * solar_installed)
 
-    # 风电出力上限
-    for t in range(H):
         cf = planning_profiles["Wind CF"].iloc[t]
-        row = np.zeros(n_var)
-        row[idx_wind.start + t] = 1
-        row[idx_inv_wind] = -cf
-        A_ub.append(row)
-        b_ub.append(cf * wind_installed)
+        ub_rows.append([(idx_wind.start + t, 1), (idx_inv_wind, -cf)])
+        ub_b.append(cf * wind_installed)
 
-    # 储能功率上限：Charge/Discharge <= existing_power + Invest_storage_power
-    for t in range(H):
-        row = np.zeros(n_var)
-        row[idx_charge.start + t] = 1
-        row[idx_inv_storage_power] = -1
-        A_ub.append(row)
-        b_ub.append(existing_storage_power)
+    # 储能功率和容量上限
+    for s, unit in enumerate(storage_units):
+        for t in range(H):
+            ub_rows.append([(charge_idx[s].start + t, 1), (inv_power_idx[s], -1)])
+            ub_b.append(unit["existing_power"])
 
-        row = np.zeros(n_var)
-        row[idx_discharge.start + t] = 1
-        row[idx_inv_storage_power] = -1
-        A_ub.append(row)
-        b_ub.append(existing_storage_power)
+            ub_rows.append([(discharge_idx[s].start + t, 1), (inv_power_idx[s], -1)])
+            ub_b.append(unit["existing_power"])
 
-    # 储能容量上限：SOC <= existing_energy + Invest_storage_energy
-    for t in range(H):
-        row = np.zeros(n_var)
-        row[idx_soc.start + t] = 1
-        row[idx_inv_storage_energy] = -1
-        A_ub.append(row)
-        b_ub.append(liion_installed_energy)
+            ub_rows.append([(soc_idx[s].start + t, 1), (inv_energy_idx[s], -1)])
+            ub_b.append(unit["installed_energy"])
 
-    # RPS 约束
+    # RPS约束
     if rps_constraint:
         r = min_res_share / 100
-        row = np.zeros(n_var)
-        row[idx_solar] = r - 1
-        row[idx_wind] = r - 1
-        row[idx_gas] = r
-        A_ub.append(row)
-        b_ub.append(0)
+        entries = []
+        for t in range(H):
+            entries.append((idx_solar.start + t, r - 1))
+            entries.append((idx_wind.start + t, r - 1))
+            entries.append((idx_gas.start + t, r))
+        ub_rows.append(entries)
+        ub_b.append(0)
 
-    # CO2 约束，按规划窗口折算年度排放上限
+    # CO2约束
     if co2_constraint:
-        row = np.zeros(n_var)
-        row[idx_gas] = gas_co2_intensity
-        A_ub.append(row)
-        b_ub.append(max_co2 * H / 8760)
+        entries = []
+        for t in range(H):
+            entries.append((idx_gas.start + t, gas_co2_intensity))
+        ub_rows.append(entries)
+        ub_b.append(max_co2 * H / 8760)
 
-    # CEEP 约束
+    # CEEP约束
     if ceep_constraint:
-        row = np.zeros(n_var)
-        row[idx_excess] = 1
-        A_ub.append(row)
-        b_ub.append(max_ceep / 100 * planning_profiles["Demand"].sum())
+        entries = []
+        for t in range(H):
+            entries.append((idx_excess.start + t, 1))
+        ub_rows.append(entries)
+        ub_b.append(max_ceep / 100 * planning_profiles["Demand"].sum())
+
+    A_eq = build_sparse_matrix(eq_rows, len(eq_rows), n_var)
+    A_ub = build_sparse_matrix(ub_rows, len(ub_rows), n_var)
 
     result = linprog(
         c=c,
-        A_ub=np.array(A_ub) if len(A_ub) > 0 else None,
-        b_ub=np.array(b_ub) if len(b_ub) > 0 else None,
-        A_eq=np.array(A_eq),
-        b_eq=np.array(b_eq),
+        A_ub=A_ub if len(ub_rows) > 0 else None,
+        b_ub=np.array(ub_b) if len(ub_rows) > 0 else None,
+        A_eq=A_eq,
+        b_eq=np.array(eq_b),
         bounds=bounds,
         method="highs"
     )
@@ -511,46 +568,63 @@ def solve_capacity_planning_optimization(
         "Gas": x[idx_gas],
         "Import": x[idx_import],
         "Export": x[idx_export],
-        "Storage charge": x[idx_charge],
-        "Storage discharge": x[idx_discharge],
-        "SOC": x[idx_soc],
         "Excess": x[idx_excess],
         "Unmet": x[idx_unmet]
     })
 
+    total_charge = np.zeros(H)
+    total_discharge = np.zeros(H)
+    total_soc = np.zeros(H)
+
+    storage_investments = {}
+    for s, unit in enumerate(storage_units):
+        charge = x[charge_idx[s]]
+        discharge = x[discharge_idx[s]]
+        soc = x[soc_idx[s]]
+        total_charge += charge
+        total_discharge += discharge
+        total_soc += soc
+
+        safe = unit["safe"]
+        planning_dispatch[f"Charge_{safe}"] = charge
+        planning_dispatch[f"Discharge_{safe}"] = discharge
+        planning_dispatch[f"SOC_{safe}"] = soc
+
+        storage_investments[unit["unit_name"]] = {
+            "energy": float(x[inv_energy_idx[s]]),
+            "power": float(x[inv_power_idx[s]])
+        }
+
+    planning_dispatch["Storage charge"] = total_charge
+    planning_dispatch["Storage discharge"] = total_discharge
+    planning_dispatch["SOC"] = total_soc
+
     planning_result = {
         "solar_invest": float(x[idx_inv_solar]),
         "wind_invest": float(x[idx_inv_wind]),
-        "storage_energy_invest": float(x[idx_inv_storage_energy]),
-        "storage_power_invest": float(x[idx_inv_storage_power]),
+        "storage_investments": storage_investments,
         "planning_objective": float(result.fun),
-        "planning_status": "Capacity planning optimization solved successfully.",
+        "planning_status": "Multi-storage capacity planning optimization solved successfully.",
         "planning_horizon_hours": H,
         "annual_scale": annual_scale,
-        "gas_capacity": gas_capacity,
-        "existing_storage_power": existing_storage_power,
-        "max_power_invest": max_power_invest
+        "gas_capacity": gas_capacity
     }
 
     return planning_result, planning_dispatch
 
 
 # =========================================================
-# 第二阶段：48 小时调度线性优化
+# 7. 第二阶段：多储能48小时调度优化
 # =========================================================
 
-def solve_linear_dispatch(
+def solve_linear_dispatch_multi_storage(
     profiles,
     solar_capacity,
     wind_capacity,
     gas_capacity,
-    storage_capacity,
-    storage_power,
-    storage_efficiency,
-    storage_loss,
+    storage_units,
     import_export_capacity,
     gas_cost,
-    storage_variable_cost,
     rps_constraint,
     min_res_share,
     co2_constraint,
@@ -558,33 +632,52 @@ def solve_linear_dispatch(
     gas_co2_intensity,
     ceep_constraint,
     max_ceep,
-    initial_soc
+    initial_socs
 ):
     T = len(profiles)
-    n_var = 10 * T
+    S = len(storage_units)
 
-    idx_solar = slice(0, T)
-    idx_wind = slice(T, 2 * T)
-    idx_gas = slice(2 * T, 3 * T)
-    idx_import = slice(3 * T, 4 * T)
-    idx_export = slice(4 * T, 5 * T)
-    idx_charge = slice(5 * T, 6 * T)
-    idx_discharge = slice(6 * T, 7 * T)
-    idx_soc = slice(7 * T, 8 * T)
-    idx_excess = slice(8 * T, 9 * T)
-    idx_unmet = slice(9 * T, 10 * T)
+    offset = 0
+    idx_solar = slice(offset, offset + T)
+    offset += T
+    idx_wind = slice(offset, offset + T)
+    offset += T
+    idx_gas = slice(offset, offset + T)
+    offset += T
+    idx_import = slice(offset, offset + T)
+    offset += T
+    idx_export = slice(offset, offset + T)
+    offset += T
+    idx_excess = slice(offset, offset + T)
+    offset += T
+    idx_unmet = slice(offset, offset + T)
+    offset += T
 
+    charge_idx = {}
+    discharge_idx = {}
+    soc_idx = {}
+    for s in range(S):
+        charge_idx[s] = slice(offset, offset + T)
+        offset += T
+        discharge_idx[s] = slice(offset, offset + T)
+        offset += T
+        soc_idx[s] = slice(offset, offset + T)
+        offset += T
+
+    n_var = offset
     c = np.zeros(n_var)
+
     c[idx_gas] = gas_cost
     c[idx_import] = profiles["Import price"].values
     c[idx_export] = -0.2 * profiles["Export price"].values
-    c[idx_charge] = storage_variable_cost
-    c[idx_discharge] = storage_variable_cost
     c[idx_excess] = 20.0
     c[idx_unmet] = 100000.0
 
-    bounds = []
+    for s, unit in enumerate(storage_units):
+        c[charge_idx[s]] = unit["variable_cost"]
+        c[discharge_idx[s]] = unit["variable_cost"]
 
+    bounds = []
     for t in range(T):
         bounds.append((0, solar_capacity * profiles["Solar CF"].iloc[t]))
     for t in range(T):
@@ -596,80 +689,98 @@ def solve_linear_dispatch(
     for _ in range(T):
         bounds.append((0, import_export_capacity))
     for _ in range(T):
-        bounds.append((0, storage_power))
+        bounds.append((0, None))  # Excess
     for _ in range(T):
-        bounds.append((0, storage_power))
-    for _ in range(T):
-        bounds.append((0, storage_capacity))
-    for _ in range(T):
-        bounds.append((0, None))
-    for _ in range(T):
-        bounds.append((0, None))
+        bounds.append((0, None))  # Unmet
 
-    A_eq = []
-    b_eq = []
+    for unit in storage_units:
+        energy_capacity = unit["final_energy"]
+        power_capacity = unit["final_power"]
+        for _ in range(T):
+            bounds.append((0, power_capacity))
+        for _ in range(T):
+            bounds.append((0, power_capacity))
+        for _ in range(T):
+            bounds.append((0, energy_capacity))
+
+    eq_rows = []
+    eq_b = []
+    ub_rows = []
+    ub_b = []
 
     # 电力平衡
     for t in range(T):
-        row = np.zeros(n_var)
-        row[idx_solar.start + t] = 1
-        row[idx_wind.start + t] = 1
-        row[idx_gas.start + t] = 1
-        row[idx_import.start + t] = 1
-        row[idx_discharge.start + t] = 1
-        row[idx_unmet.start + t] = 1
-        row[idx_charge.start + t] = -1
-        row[idx_export.start + t] = -1
-        row[idx_excess.start + t] = -1
-        A_eq.append(row)
-        b_eq.append(profiles["Demand"].iloc[t])
+        entries = [
+            (idx_solar.start + t, 1),
+            (idx_wind.start + t, 1),
+            (idx_gas.start + t, 1),
+            (idx_import.start + t, 1),
+            (idx_unmet.start + t, 1),
+            (idx_export.start + t, -1),
+            (idx_excess.start + t, -1)
+        ]
+        for s in range(S):
+            entries.append((discharge_idx[s].start + t, 1))
+            entries.append((charge_idx[s].start + t, -1))
+        eq_rows.append(entries)
+        eq_b.append(profiles["Demand"].iloc[t])
 
-    # SOC 动态
-    for t in range(T):
-        row = np.zeros(n_var)
-        row[idx_soc.start + t] = 1
-        row[idx_charge.start + t] = -storage_efficiency
-        row[idx_discharge.start + t] = 1 / storage_efficiency if storage_efficiency > 0 else 1
+    # SOC动态
+    for s, unit in enumerate(storage_units):
+        eta = unit["efficiency"]
+        loss = unit["loss"]
+        initial_soc = initial_socs.get(unit["unit_name"], unit["final_energy"] * 0.5)
 
-        if t == 0:
-            b_value = initial_soc * (1 - storage_loss)
-        else:
-            row[idx_soc.start + t - 1] = -(1 - storage_loss)
-            b_value = 0
+        for t in range(T):
+            entries = [
+                (soc_idx[s].start + t, 1),
+                (charge_idx[s].start + t, -eta),
+                (discharge_idx[s].start + t, 1 / eta)
+            ]
+            if t == 0:
+                b_value = initial_soc * (1 - loss)
+            else:
+                entries.append((soc_idx[s].start + t - 1, -(1 - loss)))
+                b_value = 0
+            eq_rows.append(entries)
+            eq_b.append(b_value)
 
-        A_eq.append(row)
-        b_eq.append(b_value)
-
-    A_ub = []
-    b_ub = []
-
+    # RPS约束
     if rps_constraint:
         r = min_res_share / 100
-        row = np.zeros(n_var)
-        row[idx_solar] = r - 1
-        row[idx_wind] = r - 1
-        row[idx_gas] = r
-        A_ub.append(row)
-        b_ub.append(0)
+        entries = []
+        for t in range(T):
+            entries.append((idx_solar.start + t, r - 1))
+            entries.append((idx_wind.start + t, r - 1))
+            entries.append((idx_gas.start + t, r))
+        ub_rows.append(entries)
+        ub_b.append(0)
 
+    # CO2约束
     if co2_constraint:
-        row = np.zeros(n_var)
-        row[idx_gas] = gas_co2_intensity
-        A_ub.append(row)
-        b_ub.append(max_co2 * T / 8760)
+        entries = []
+        for t in range(T):
+            entries.append((idx_gas.start + t, gas_co2_intensity))
+        ub_rows.append(entries)
+        ub_b.append(max_co2 * T / 8760)
 
+    # CEEP约束
     if ceep_constraint:
-        row = np.zeros(n_var)
-        row[idx_excess] = 1
-        A_ub.append(row)
-        b_ub.append(max_ceep / 100 * profiles["Demand"].sum())
+        entries = []
+        for t in range(T):
+            entries.append((idx_excess.start + t, 1))
+        ub_rows.append(entries)
+        ub_b.append(max_ceep / 100 * profiles["Demand"].sum())
+
+    A_eq = build_sparse_matrix(eq_rows, len(eq_rows), n_var)
+    A_ub = build_sparse_matrix(ub_rows, len(ub_rows), n_var)
 
     result = linprog(
         c=c,
-        A_ub=np.array(A_ub) if len(A_ub) > 0 else None,
-        b_ub=np.array(b_ub) if len(b_ub) > 0 else None,
-        A_eq=np.array(A_eq),
-        b_eq=np.array(b_eq),
+        A_ub=A_ub if len(ub_rows) > 0 else None,
+        b_ub=np.array(ub_b) if len(ub_rows) > 0 else None,
+        A_eq=A_eq,
+        b_eq=np.array(eq_b),
         bounds=bounds,
         method="highs"
     )
@@ -687,33 +798,48 @@ def solve_linear_dispatch(
         "Gas": x[idx_gas],
         "Import": x[idx_import],
         "Export": x[idx_export],
-        "Storage charge": x[idx_charge],
-        "Storage discharge": x[idx_discharge],
-        "SOC": x[idx_soc],
         "Excess": x[idx_excess],
         "Unmet": x[idx_unmet]
     })
+
+    total_charge = np.zeros(T)
+    total_discharge = np.zeros(T)
+    total_soc = np.zeros(T)
+
+    for s, unit in enumerate(storage_units):
+        safe = unit["safe"]
+        charge = x[charge_idx[s]]
+        discharge = x[discharge_idx[s]]
+        soc = x[soc_idx[s]]
+
+        dispatch_df[f"Charge_{safe}"] = charge
+        dispatch_df[f"Discharge_{safe}"] = discharge
+        dispatch_df[f"SOC_{safe}"] = soc
+
+        total_charge += charge
+        total_discharge += discharge
+        total_soc += soc
+
+    dispatch_df["Storage charge"] = total_charge
+    dispatch_df["Storage discharge"] = total_discharge
+    dispatch_df["SOC"] = total_soc
 
     return dispatch_df, result.fun
 
 
 # =========================================================
-# 第二阶段：48 小时滚动优化
+# 8. 第二阶段：多储能48小时滚动优化
 # =========================================================
 
-def solve_rolling_dispatch(
+def solve_rolling_dispatch_multi_storage(
     full_profiles,
     rolling_days,
     solar_capacity,
     wind_capacity,
     gas_capacity,
-    storage_capacity,
-    storage_power,
-    storage_efficiency,
-    storage_loss,
+    storage_units,
     import_export_capacity,
     gas_cost,
-    storage_variable_cost,
     rps_constraint,
     min_res_share,
     co2_constraint,
@@ -724,7 +850,11 @@ def solve_rolling_dispatch(
 ):
     all_saved_results = []
     rolling_logs = []
-    current_soc = storage_capacity * 0.5
+
+    current_socs = {
+        unit["unit_name"]: unit["final_energy"] * 0.5
+        for unit in storage_units
+    }
 
     for day in range(rolling_days):
         start_hour = day * 24
@@ -734,18 +864,14 @@ def solve_rolling_dispatch(
         forecast_24h = make_forecast_profiles(real_next_day=real_next_24h, seed=100 + day)
         window_48h = pd.concat([real_24h, forecast_24h], ignore_index=True)
 
-        dispatch_48h, objective_value = solve_linear_dispatch(
+        dispatch_48h, objective_value = solve_linear_dispatch_multi_storage(
             profiles=window_48h,
             solar_capacity=solar_capacity,
             wind_capacity=wind_capacity,
             gas_capacity=gas_capacity,
-            storage_capacity=storage_capacity,
-            storage_power=storage_power,
-            storage_efficiency=storage_efficiency,
-            storage_loss=storage_loss,
+            storage_units=storage_units,
             import_export_capacity=import_export_capacity,
             gas_cost=gas_cost,
-            storage_variable_cost=storage_variable_cost,
             rps_constraint=rps_constraint,
             min_res_share=min_res_share,
             co2_constraint=co2_constraint,
@@ -753,7 +879,7 @@ def solve_rolling_dispatch(
             gas_co2_intensity=gas_co2_intensity,
             ceep_constraint=ceep_constraint,
             max_ceep=max_ceep,
-            initial_soc=current_soc
+            initial_socs=current_socs
         )
 
         if dispatch_48h is None:
@@ -764,16 +890,21 @@ def solve_rolling_dispatch(
         saved_24h["Window type"] = "real 24h result"
         all_saved_results.append(saved_24h)
 
-        current_soc = float(saved_24h["SOC"].iloc[-1])
-
-        rolling_logs.append({
+        log_item = {
             "Rolling day": day + 1,
             "Window start period": int(real_24h["Period"].iloc[0]),
             "Window end period": int(real_next_24h["Period"].iloc[-1]),
             "Saved periods": "first 24 hours",
-            "Final SOC after saved horizon [MWh]": current_soc,
             "Objective value of 48h window": objective_value
-        })
+        }
+
+        for unit in storage_units:
+            safe = unit["safe"]
+            final_soc = float(saved_24h[f"SOC_{safe}"].iloc[-1])
+            current_socs[unit["unit_name"]] = final_soc
+            log_item[f"Final SOC {unit['unit_name']} [MWh]"] = final_soc
+
+        rolling_logs.append(log_item)
 
     final_dispatch = pd.concat(all_saved_results, ignore_index=True)
     rolling_log_df = pd.DataFrame(rolling_logs)
@@ -781,10 +912,10 @@ def solve_rolling_dispatch(
 
 
 # =========================================================
-# 结果图
+# 9. 结果图
 # =========================================================
 
-def create_result_figures(result_df, investment_df, planning_dispatch=None):
+def create_result_figures(result_df, investment_df, storage_units, planning_dispatch=None):
     figures = {}
 
     fig1, ax1 = plt.subplots(figsize=(10, 4))
@@ -800,82 +931,87 @@ def create_result_figures(result_df, investment_df, planning_dispatch=None):
     figures["power_generation.png"] = fig_to_bytes(fig1)
 
     gen_df = investment_df[investment_df["Unit"].isin(["MW"])]
-    fig2, ax2 = plt.subplots(figsize=(7, 4))
+    fig2, ax2 = plt.subplots(figsize=(8, 4))
     ax2.bar(gen_df["Technology"], gen_df["Additional capacity"])
     ax2.set_ylabel("Additional capacity [MW]")
-    ax2.set_title("Investments into generation and power capacities")
+    ax2.set_title("Investments into generation and storage power capacities")
+    ax2.tick_params(axis="x", rotation=30)
     figures["generation_and_power_investment.png"] = fig_to_bytes(fig2)
 
-    storage_energy_value = float(
-        investment_df.loc[investment_df["Technology"] == "Liion storage energy", "Additional capacity"].iloc[0]
-    )
-    fig3, ax3 = plt.subplots(figsize=(6, 4))
-    ax3.bar(["Liion storage energy"], [storage_energy_value])
+    energy_df = investment_df[investment_df["Unit"].isin(["MWh"])]
+    fig3, ax3 = plt.subplots(figsize=(8, 4))
+    ax3.bar(energy_df["Technology"], energy_df["Additional capacity"])
     ax3.set_ylabel("Additional capacity [MWh]")
-    ax3.set_title("Investments into storage energy capacity")
+    ax3.set_title("Investments into storage energy capacities")
+    ax3.tick_params(axis="x", rotation=30)
     figures["storage_energy_investment.png"] = fig_to_bytes(fig3)
 
     fig4, ax4 = plt.subplots(figsize=(10, 4))
-    ax4.plot(result_df["Period"], result_df["Storage discharge"], label="Discharge")
-    ax4.plot(result_df["Period"], -result_df["Storage charge"], label="Charge")
+    ax4.plot(result_df["Period"], result_df["Storage discharge"], label="Total discharge")
+    ax4.plot(result_df["Period"], -result_df["Storage charge"], label="Total charge")
     ax4.axhline(0, linewidth=0.8)
     ax4.set_xlabel("Period")
     ax4.set_ylabel("Power [MW]")
-    ax4.set_title("Input/output to storage")
+    ax4.set_title("Total input/output to storage")
     ax4.legend()
     figures["storage_input_output.png"] = fig_to_bytes(fig4)
 
     fig5, ax5 = plt.subplots(figsize=(10, 4))
-    ax5.plot(result_df["Period"], result_df["SOC"], label="SOC")
+    ax5.plot(result_df["Period"], result_df["SOC"], label="Total SOC")
     ax5.set_xlabel("Period")
     ax5.set_ylabel("SOC [MWh]")
-    ax5.set_title("Storage SOC")
+    ax5.set_title("Total storage SOC")
     ax5.legend()
     figures["storage_soc.png"] = fig_to_bytes(fig5)
 
     fig6, ax6 = plt.subplots(figsize=(10, 4))
-    ax6.plot(result_df["Period"], result_df["Demand"], label="Demand")
-    total_supply = (
-        result_df["Solar"]
-        + result_df["Wind"]
-        + result_df["Gas"]
-        + result_df["Import"]
-        + result_df["Storage discharge"]
-    )
-    ax6.plot(result_df["Period"], total_supply, label="Total supply")
+    for unit in storage_units:
+        col = f"SOC_{unit['safe']}"
+        if col in result_df.columns:
+            ax6.plot(result_df["Period"], result_df[col], label=unit["unit_name"])
     ax6.set_xlabel("Period")
-    ax6.set_ylabel("Power [MW]")
-    ax6.set_title("Demand and supply balance")
+    ax6.set_ylabel("SOC [MWh]")
+    ax6.set_title("Storage SOC by technology")
     ax6.legend()
-    figures["demand_supply_balance.png"] = fig_to_bytes(fig6)
+    figures["storage_soc_by_technology.png"] = fig_to_bytes(fig6)
 
     fig7, ax7 = plt.subplots(figsize=(10, 4))
-    ax7.plot(result_df["Period"], result_df["Excess"], label="Excess electricity")
-    ax7.plot(result_df["Period"], result_df["Unmet"], label="Unmet demand")
+    ax7.plot(result_df["Period"], result_df["Demand"], label="Demand")
+    total_supply = result_df["Solar"] + result_df["Wind"] + result_df["Gas"] + result_df["Import"] + result_df["Storage discharge"]
+    ax7.plot(result_df["Period"], total_supply, label="Total supply")
     ax7.set_xlabel("Period")
-    ax7.set_ylabel("Energy [MWh]")
-    ax7.set_title("Excess electricity and unmet demand")
+    ax7.set_ylabel("Power [MW]")
+    ax7.set_title("Demand and supply balance")
     ax7.legend()
-    figures["excess_unmet.png"] = fig_to_bytes(fig7)
+    figures["demand_supply_balance.png"] = fig_to_bytes(fig7)
 
-    if planning_dispatch is not None:
+    fig8, ax8 = plt.subplots(figsize=(10, 4))
+    ax8.plot(result_df["Period"], result_df["Excess"], label="Excess electricity")
+    ax8.plot(result_df["Period"], result_df["Unmet"], label="Unmet demand")
+    ax8.set_xlabel("Period")
+    ax8.set_ylabel("Energy [MWh]")
+    ax8.set_title("Excess electricity and unmet demand")
+    ax8.legend()
+    figures["excess_unmet.png"] = fig_to_bytes(fig8)
+
+    if planning_dispatch is not None and not planning_dispatch.empty:
         sample = planning_dispatch.iloc[:min(168, len(planning_dispatch))]
-        fig8, ax8 = plt.subplots(figsize=(10, 4))
-        ax8.plot(sample["Period"], sample["Solar"], label="Solar")
-        ax8.plot(sample["Period"], sample["Wind"], label="Wind")
-        ax8.plot(sample["Period"], sample["Gas"], label="Gas")
-        ax8.plot(sample["Period"], sample["Import"], label="Import")
-        ax8.set_xlabel("Period")
-        ax8.set_ylabel("Power [MW]")
-        ax8.set_title("Capacity planning dispatch preview")
-        ax8.legend()
-        figures["capacity_planning_dispatch_preview.png"] = fig_to_bytes(fig8)
+        fig9, ax9 = plt.subplots(figsize=(10, 4))
+        ax9.plot(sample["Period"], sample["Solar"], label="Solar")
+        ax9.plot(sample["Period"], sample["Wind"], label="Wind")
+        ax9.plot(sample["Period"], sample["Gas"], label="Gas")
+        ax9.plot(sample["Period"], sample["Import"], label="Import")
+        ax9.set_xlabel("Period")
+        ax9.set_ylabel("Power [MW]")
+        ax9.set_title("Capacity planning dispatch preview")
+        ax9.legend()
+        figures["capacity_planning_dispatch_preview.png"] = fig_to_bytes(fig9)
 
     return figures
 
 
 # =========================================================
-# 页面布局
+# 10. 页面布局
 # =========================================================
 
 left, right = st.columns([1, 2])
@@ -885,35 +1021,11 @@ with left:
 
     st.markdown("## Include:")
 
-    rps_constraint = st.checkbox(
-        "RPS constraint",
-        value=True,
-        help="Apply minimum renewable share requirement for generation"
-    )
-
-    co2_constraint = st.checkbox(
-        "CO₂ constraint",
-        value=True,
-        help="Apply maximum CO₂ emission limits during optimization"
-    )
-
-    ceep_constraint = st.checkbox(
-        "CEEP constraint",
-        value=True,
-        help="Limit Critical Excess Electricity Production to allowed level"
-    )
-
-    optimize_capacity = st.checkbox(
-        "Optimize generation capacity",
-        value=True,
-        help="Allow capacity expansion of generation and storage technologies"
-    )
-
-    restrict_investments = st.checkbox(
-        "Restrict investments",
-        value=False,
-        help="Reserved option for future investment zoning limits"
-    )
+    rps_constraint = st.checkbox("RPS constraint", value=True, help="Apply minimum renewable share requirement for generation")
+    co2_constraint = st.checkbox("CO₂ constraint", value=True, help="Apply maximum CO₂ emission limits during optimization")
+    ceep_constraint = st.checkbox("CEEP constraint", value=True, help="Limit Critical Excess Electricity Production to allowed level")
+    optimize_capacity = st.checkbox("Optimize generation capacity", value=True, help="Allow capacity expansion of generation and storage technologies")
+    restrict_investments = st.checkbox("Restrict investments", value=False, help="Reserved option for future investment zoning limits")
 
     st.markdown("## Enable storage technologies:")
 
@@ -932,18 +1044,9 @@ with left:
     ]
 
     storage_selected = {}
-
     for name in storage_names:
-        storage_selected[name] = st.checkbox(
-            name,
-            value=True if name == "Li-ion storage" else select_all_storage
-        )
-
-        st.checkbox(
-            f"Use ratio for {name}",
-            value=use_all_ratios,
-            key=f"ratio_{name}"
-        )
+        storage_selected[name] = st.checkbox(name, value=True if name == "Li-ion storage" else select_all_storage)
+        st.checkbox(f"Use ratio for {name}", value=use_all_ratios, key=f"ratio_{name}")
 
     st.markdown("## Model Parameters:")
 
@@ -961,7 +1064,8 @@ with left:
         "Rolling days for myopic phase",
         min_value=1,
         max_value=30,
-        value=7
+        value=30,
+        help="V9 focuses on a 30-day rolling horizon for stable cloud deployment."
     )
 
     planning_hours = st.number_input(
@@ -970,28 +1074,16 @@ with left:
         max_value=720,
         value=168,
         step=24,
-        help="V7 uses representative hours for capacity optimization to keep cloud deployment responsive."
+        help="Representative hours are used for capacity planning to keep the cloud version responsive."
     )
 
     st.markdown("## Electricity Price Distribution CSV")
 
-    uploaded_csv = st.file_uploader(
-        "Upload custom electricity price CSV or full profile CSV",
-        type=["csv"]
-    )
+    uploaded_csv = st.file_uploader("Upload custom electricity price CSV or full profile CSV", type=["csv"])
 
-    country_code = st.selectbox(
-        "Country code",
-        ["HR", "DE", "FR", "AT", "BE", "BG", "CZ", "DK", "ES", "SE"]
-    )
+    country_code = st.selectbox("Country code", ["HR", "DE", "FR", "AT", "BE", "BG", "CZ", "DK", "ES", "SE"])
 
-    template_df = generate_profiles(
-        total_demand=total_demand,
-        import_price=import_price,
-        export_price=export_price,
-        hours=8760
-    )
-
+    template_df = generate_profiles(total_demand=total_demand, import_price=import_price, export_price=export_price, hours=8760)
     template_df_for_download = template_df.rename(columns={
         "Period": "period",
         "Demand": "demand",
@@ -1013,7 +1105,6 @@ with right:
     st.markdown("## Data")
 
     st.markdown("### Modify Generator Parameters")
-
     generator_default = pd.DataFrame({
         "Unit Name": ["PP gas", "solar", "wind"],
         "Installed Capacity [MW]": [0.0, 10.0, 20.0],
@@ -1022,66 +1113,25 @@ with right:
         "Capital Investment Cost [M EUR/MW]": [1.3, 0.56, 1.1],
         "CO₂ Intensity [tCO₂/MWh]": [0.398, 0.0, 0.0]
     })
-
-    generator_df = st.data_editor(
-        generator_default,
-        num_rows="fixed",
-        use_container_width=True,
-        key="generator_editor"
-    )
+    generator_df = st.data_editor(generator_default, num_rows="fixed", use_container_width=True, key="generator_editor")
 
     st.markdown("### Storage Tech Data")
-
     storage_default = pd.DataFrame({
-        "Unit Name": [
-            "Liion storage",
-            "Gravity storage",
-            "CAES",
-            "LAES",
-            "VRFB",
-            "SMES",
-            "Flywheel storage",
-            "Ultracapacitor"
-        ],
-        "Max Investment [MWh]": [300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "Unit Name": ["Liion storage", "Gravity storage", "CAES", "LAES", "VRFB", "SMES", "Flywheel storage", "Ultracapacitor"],
+        "Max Investment [MWh]": [300.0, 200.0, 300.0, 300.0, 200.0, 50.0, 50.0, 30.0],
         "Installed Capacity [MWh]": [2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "Efficiency [-]": [0.90, 0.84, 0.51, 0.50, 0.75, 0.925, 0.90, 0.92],
-        "Storage Ratio [-]": [0.5, 0.17, 0.07, 0.5, 0.1, 360.0, 360.3, 360.0],
+        "Storage Ratio [-]": [0.5, 0.17, 0.07, 0.5, 0.1, 1.0, 2.0, 5.0],
         "Variable Cost [EUR/MWh]": [1.0, 15.0, 30.0, 80.0, 60.0, 55.0, 35.0, 55.0],
-        "Input/output capacity [MW]": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "Maximum investment into input/output system [MW]": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "Hourly storage loss as a share of SOC [-]": [
-            0.00002,
-            0.000001,
-            0.000001,
-            0.000001,
-            0.00001,
-            0.001,
-            0.03,
-            0.003
-        ]
+        "Input/output capacity [MW]": [0.0] * 8,
+        "Maximum investment into input/output system [MW]": [0.0] * 8,
+        "Hourly storage loss as a share of SOC [-]": [0.00002, 0.000001, 0.000001, 0.000001, 0.00001, 0.001, 0.03, 0.003]
     })
-
-    storage_df = st.data_editor(
-        storage_default,
-        num_rows="fixed",
-        use_container_width=True,
-        key="storage_editor"
-    )
+    storage_df = st.data_editor(storage_default, num_rows="fixed", use_container_width=True, key="storage_editor")
 
     st.markdown("### Annual Investment Cost")
-
     capex_default = pd.DataFrame({
-        "Technology": [
-            "Liion storage",
-            "Gravity storage",
-            "CAES",
-            "LAES",
-            "VRFB",
-            "SMES",
-            "Flywheel storage",
-            "Ultracapacitor"
-        ],
+        "Technology": ["Liion storage", "Gravity storage", "CAES", "LAES", "VRFB", "SMES", "Flywheel storage", "Ultracapacitor"],
         "Investment Cost": [1.042, 5.92, 9.0, 1.17, 20.0, 1.15, 0.90, 1.20],
         "Unit": ["M EUR/MWh"] * 8,
         "Description": [
@@ -1095,41 +1145,26 @@ with right:
             "Ultracapacitor energy storage"
         ]
     })
-
-    capex_df = st.data_editor(
-        capex_default,
-        num_rows="fixed",
-        use_container_width=True,
-        key="capex_editor"
-    )
+    capex_df = st.data_editor(capex_default, num_rows="fixed", use_container_width=True, key="capex_editor")
 
     st.markdown("### Fuel Costs")
-
     fuel_default = pd.DataFrame({
         "Fuel": ["Gas", "Solar", "Wind"],
         "Cost": [60.0, 0.0, 0.0],
         "Unit": ["EUR/MWh", "EUR/MWh", "EUR/MWh"]
     })
-
-    fuel_df = st.data_editor(
-        fuel_default,
-        num_rows="fixed",
-        use_container_width=True,
-        key="fuel_editor"
-    )
+    fuel_df = st.data_editor(fuel_default, num_rows="fixed", use_container_width=True, key="fuel_editor")
 
 
 # =========================================================
-# 运行区
+# 11. 运行区
 # =========================================================
 
 st.divider()
 
 col_start, col_quit = st.columns([1, 1])
-
 with col_start:
     start = st.button("Start simulation")
-
 with col_quit:
     quit_button = st.button("Quit")
 
@@ -1138,9 +1173,13 @@ if quit_button:
 
 if start:
     st.markdown("## Model Status")
-
     status_text = st.empty()
     progress_bar = st.progress(0)
+
+    selected_storage_units = get_selected_storage_units(storage_selected, storage_df, capex_df, service_life)
+
+    if len(selected_storage_units) == 0:
+        st.warning("No storage technology selected. The model will run without storage.")
 
     required_hours = int(rolling_days) * 24 + 24
     required_hours_for_profiles = max(required_hours, int(planning_hours))
@@ -1161,11 +1200,8 @@ if start:
         st.write("Reason:", str(e))
         st.stop()
 
-    # -----------------------------------------------------
-    # 第一阶段：容量优化
-    # -----------------------------------------------------
-    status_text.success("Solving first phase - capacity planning optimization")
-
+    # 第一阶段：多储能容量规划
+    status_text.success("Solving first phase - multi-storage capacity planning optimization")
     for i in range(0, 25):
         progress_bar.progress(i)
         time.sleep(0.01)
@@ -1175,8 +1211,7 @@ if start:
     planning_result, planning_dispatch = solve_capacity_planning_optimization(
         planning_profiles=planning_profiles,
         generator_df=generator_df,
-        storage_df=storage_df,
-        capex_df=capex_df,
+        storage_units=selected_storage_units,
         fuel_df=fuel_df,
         service_life=service_life,
         import_export_capacity=import_export_capacity,
@@ -1191,7 +1226,7 @@ if start:
 
     if planning_result is None:
         status_text.error("MODEL FAILED")
-        st.error("Capacity planning optimization failed.")
+        st.error("Multi-storage capacity planning optimization failed.")
         st.write("Reason:", planning_dispatch)
         st.warning("Try reducing Minimum RES share, increasing Max Investment, increasing Import/export capacity, or disabling strict constraints.")
         st.stop()
@@ -1202,60 +1237,39 @@ if start:
         progress_bar.progress(i)
         time.sleep(0.01)
 
-    # -----------------------------------------------------
-    # 将容量规划结果传递给滚动调度
-    # -----------------------------------------------------
+    # 容量规划结果传递给滚动调度
     solar_installed = get_table_value(generator_df, "solar", "Installed Capacity [MW]", 0.0)
     wind_installed = get_table_value(generator_df, "wind", "Installed Capacity [MW]", 0.0)
-    gas_installed = get_table_value(generator_df, "PP gas", "Installed Capacity [MW]", 0.0)
 
     solar_invest = planning_result["solar_invest"]
     wind_invest = planning_result["wind_invest"]
-    storage_energy_invest = planning_result["storage_energy_invest"]
-    storage_power_invest = planning_result["storage_power_invest"]
-
     solar_capacity = solar_installed + solar_invest
     wind_capacity = wind_installed + wind_invest
-
-    liion_installed_energy = get_table_value(storage_df, "Liion storage", "Installed Capacity [MWh]", 0.0)
-    storage_capacity = liion_installed_energy + storage_energy_invest
-
-    storage_efficiency = get_table_value(storage_df, "Liion storage", "Efficiency [-]", 0.9)
-    storage_loss = get_table_value(storage_df, "Liion storage", "Hourly storage loss as a share of SOC [-]", 0.00002)
-    storage_ratio = get_table_value(storage_df, "Liion storage", "Storage Ratio [-]", 0.5)
-    storage_variable_cost = get_table_value(storage_df, "Liion storage", "Variable Cost [EUR/MWh]", 1.0)
-
-    existing_storage_power = get_table_value(storage_df, "Liion storage", "Input/output capacity [MW]", 0.0)
-    if existing_storage_power <= 0:
-        if storage_ratio <= 1:
-            existing_storage_power = liion_installed_energy * storage_ratio
-        else:
-            existing_storage_power = liion_installed_energy / storage_ratio
-
-    storage_power = existing_storage_power + storage_power_invest
 
     gas_capacity = planning_result["gas_capacity"]
     gas_cost = get_named_value(fuel_df, "Fuel", "Gas", "Cost", 60.0)
     gas_co2_intensity = get_table_value(generator_df, "PP gas", "CO₂ Intensity [tCO₂/MWh]", 0.398)
 
-    # -----------------------------------------------------
-    # 第二阶段：48h 滚动调度优化
-    # -----------------------------------------------------
-    status_text.info("MODEL RUNNING - Myopic phase with 48h rolling optimization")
+    storage_investments = planning_result["storage_investments"]
+    for unit in selected_storage_units:
+        inv = storage_investments.get(unit["unit_name"], {"energy": 0.0, "power": 0.0})
+        unit["energy_invest"] = inv["energy"]
+        unit["power_invest"] = inv["power"]
+        unit["final_energy"] = unit["installed_energy"] + inv["energy"]
+        unit["final_power"] = unit["existing_power"] + inv["power"]
 
-    result_df, rolling_log_df, optimization_info = solve_rolling_dispatch(
+    # 第二阶段：多储能滚动调度
+    status_text.info("MODEL RUNNING - Myopic phase with multi-storage 48h rolling optimization")
+
+    result_df, rolling_log_df, optimization_info = solve_rolling_dispatch_multi_storage(
         full_profiles=profiles.iloc[:required_hours].copy(),
         rolling_days=int(rolling_days),
         solar_capacity=solar_capacity,
         wind_capacity=wind_capacity,
         gas_capacity=gas_capacity,
-        storage_capacity=storage_capacity,
-        storage_power=storage_power,
-        storage_efficiency=storage_efficiency,
-        storage_loss=storage_loss,
+        storage_units=selected_storage_units,
         import_export_capacity=import_export_capacity,
         gas_cost=gas_cost,
-        storage_variable_cost=storage_variable_cost,
         rps_constraint=rps_constraint,
         min_res_share=min_res_share,
         co2_constraint=co2_constraint,
@@ -1271,19 +1285,15 @@ if start:
 
     if result_df is None:
         status_text.error("MODEL FAILED")
-        st.error("48h rolling linear optimization failed.")
+        st.error("Multi-storage 48h rolling linear optimization failed.")
         st.write("Reason:", optimization_info)
         st.warning("Try reducing Minimum RES share, increasing Max Investment, increasing Import/export capacity, or disabling strict constraints.")
     else:
         status_text.success("MODEL SOLVED")
         st.success("Progress in myopic phase: 100%")
-        st.success("Capacity planning optimization and 48h rolling dispatch solved successfully.")
+        st.success("Multi-storage capacity planning and 48h rolling dispatch solved successfully.")
 
-        # -----------------------------------------------------
-        # 输出结果表格
-        # -----------------------------------------------------
         st.markdown("## Input Summary")
-
         summary_df = pd.DataFrame({
             "Item": [
                 "Scenario name",
@@ -1326,14 +1336,10 @@ if start:
                 profile_source_message
             ]
         })
-
         st.dataframe(summary_df, use_container_width=True)
 
-        selected_storage_list = [
-            name for name, selected in storage_selected.items() if selected
-        ]
-
-        st.markdown("### Selected Storage Technologies")
+        selected_storage_list = [unit["unit_name"] for unit in selected_storage_units]
+        st.markdown("### Selected Storage Technologies Actually Used in Model")
         st.write(selected_storage_list)
 
         if uploaded_csv is not None:
@@ -1342,61 +1348,34 @@ if start:
             preview_df = pd.read_csv(uploaded_csv)
             st.dataframe(preview_df.head(), use_container_width=True)
 
-        planning_result_df = pd.DataFrame({
-            "Item": [
-                "Optimal solar investment [MW]",
-                "Optimal wind investment [MW]",
-                "Optimal storage energy investment [MWh]",
-                "Optimal storage power investment [MW]",
-                "Planning objective value [EUR/year]",
-                "Planning horizon [h]",
-                "Annual scale factor",
-                "Gas capacity used in planning [MW]"
-            ],
-            "Value": [
-                solar_invest,
-                wind_invest,
-                storage_energy_invest,
-                storage_power_invest,
-                planning_result["planning_objective"],
-                planning_result["planning_horizon_hours"],
-                planning_result["annual_scale"],
-                planning_result["gas_capacity"]
-            ]
-        })
+        planning_result_rows = [
+            ["Optimal solar investment [MW]", solar_invest],
+            ["Optimal wind investment [MW]", wind_invest],
+            ["Planning objective value [EUR/year]", planning_result["planning_objective"]],
+            ["Planning horizon [h]", planning_result["planning_horizon_hours"]],
+            ["Annual scale factor", planning_result["annual_scale"]],
+            ["Gas capacity used in planning [MW]", planning_result["gas_capacity"]]
+        ]
+        for unit in selected_storage_units:
+            planning_result_rows.append([f"Optimal {unit['unit_name']} energy investment [MWh]", unit["energy_invest"]])
+            planning_result_rows.append([f"Optimal {unit['unit_name']} power investment [MW]", unit["power_invest"]])
+
+        planning_result_df = pd.DataFrame(planning_result_rows, columns=["Item", "Value"])
 
         st.markdown("## Capacity Planning Optimization Results")
         st.dataframe(planning_result_df, use_container_width=True)
 
-        investment_df = pd.DataFrame({
-            "Technology": [
-                "Solar",
-                "Wind",
-                "Liion storage energy",
-                "Liion storage power"
-            ],
-            "Additional capacity": [
-                solar_invest,
-                wind_invest,
-                storage_energy_invest,
-                storage_power_invest
-            ],
-            "Final capacity": [
-                solar_capacity,
-                wind_capacity,
-                storage_capacity,
-                storage_power
-            ],
-            "Unit": [
-                "MW",
-                "MW",
-                "MWh",
-                "MW"
-            ]
-        })
+        investment_rows = [
+            ["Solar", solar_invest, solar_capacity, "MW"],
+            ["Wind", wind_invest, wind_capacity, "MW"]
+        ]
+        for unit in selected_storage_units:
+            investment_rows.append([f"{unit['unit_name']} energy", unit["energy_invest"], unit["final_energy"], "MWh"])
+            investment_rows.append([f"{unit['unit_name']} power", unit["power_invest"], unit["final_power"], "MW"])
+
+        investment_df = pd.DataFrame(investment_rows, columns=["Technology", "Additional capacity", "Final capacity", "Unit"])
 
         st.markdown("## Results")
-
         st.markdown("### Investment Results")
         st.dataframe(investment_df, use_container_width=True)
 
@@ -1406,16 +1385,15 @@ if start:
         st.markdown("### Dispatch Results Preview")
         st.dataframe(result_df.head(24), use_container_width=True)
 
-        total_generation = result_df[
-            ["Solar", "Wind", "Gas", "Import", "Storage discharge"]
-        ].sum().sum()
-
+        total_generation = result_df[["Solar", "Wind", "Gas", "Import", "Storage discharge"]].sum().sum()
         total_renewable = result_df[["Solar", "Wind"]].sum().sum()
         total_gas = result_df["Gas"].sum()
         total_import = result_df["Import"].sum()
         total_export = result_df["Export"].sum()
         total_excess = result_df["Excess"].sum()
         total_unmet = result_df["Unmet"].sum()
+        total_storage_charge = result_df["Storage charge"].sum()
+        total_storage_discharge = result_df["Storage discharge"].sum()
 
         metric_df = pd.DataFrame({
             "Metric": [
@@ -1423,6 +1401,8 @@ if start:
                 "Total gas generation [MWh]",
                 "Total import [MWh]",
                 "Total export [MWh]",
+                "Total storage charge [MWh]",
+                "Total storage discharge [MWh]",
                 "Total excess electricity [MWh]",
                 "Total unmet demand [MWh]",
                 "Renewable share [%]"
@@ -1432,6 +1412,8 @@ if start:
                 total_gas,
                 total_import,
                 total_export,
+                total_storage_charge,
+                total_storage_discharge,
                 total_excess,
                 total_unmet,
                 total_renewable / total_generation * 100 if total_generation > 0 else 0
@@ -1444,30 +1426,26 @@ if start:
         figures = create_result_figures(
             result_df=result_df,
             investment_df=investment_df,
+            storage_units=selected_storage_units,
             planning_dispatch=planning_dispatch
         )
 
         col_fig1, col_fig2 = st.columns(2)
-
         with col_fig1:
             st.image(figures["power_generation.png"], caption="Power generation")
-            st.image(figures["generation_and_power_investment.png"], caption="Investments into generation and power capacities")
-            st.image(figures["storage_energy_investment.png"], caption="Investments into storage energy capacity")
+            st.image(figures["generation_and_power_investment.png"], caption="Investments into generation and storage power capacities")
+            st.image(figures["storage_energy_investment.png"], caption="Investments into storage energy capacities")
             st.image(figures["excess_unmet.png"], caption="Excess electricity and unmet demand")
-
             if "capacity_planning_dispatch_preview.png" in figures:
                 st.image(figures["capacity_planning_dispatch_preview.png"], caption="Capacity planning dispatch preview")
 
         with col_fig2:
-            st.image(figures["storage_input_output.png"], caption="Input/output to storage")
-            st.image(figures["storage_soc.png"], caption="Storage SOC")
+            st.image(figures["storage_input_output.png"], caption="Total input/output to storage")
+            st.image(figures["storage_soc.png"], caption="Total storage SOC")
+            st.image(figures["storage_soc_by_technology.png"], caption="Storage SOC by technology")
             st.image(figures["demand_supply_balance.png"], caption="Demand and supply balance")
 
-        # -----------------------------------------------------
-        # 下载结果
-        # -----------------------------------------------------
         zip_buffer = BytesIO()
-
         with zipfile.ZipFile(zip_buffer, "w") as zip_file:
             zip_file.writestr("input_profiles_used.csv", profiles.to_csv(index=False))
             zip_file.writestr("capacity_planning_results.csv", planning_result_df.to_csv(index=False))
@@ -1476,12 +1454,10 @@ if start:
             zip_file.writestr("investment_results.csv", investment_df.to_csv(index=False))
             zip_file.writestr("key_indicators.csv", metric_df.to_csv(index=False))
             zip_file.writestr("rolling_log.csv", rolling_log_df.to_csv(index=False))
-
             for file_name, image_bytes in figures.items():
                 zip_file.writestr(file_name, image_bytes)
 
         zip_buffer.seek(0)
-
         st.download_button(
             label="Download Results",
             data=zip_buffer,
