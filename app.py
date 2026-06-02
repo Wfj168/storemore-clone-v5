@@ -9,13 +9,13 @@ import zipfile
 import time
 
 st.set_page_config(
-    page_title="StoreMore Clone V10.1",
+    page_title="StoreMore Clone V11",
     layout="wide"
 )
 
 st.title("StoreMore")
 st.subheader("Energy system modelling software")
-st.caption("V10.1: annualized-cost multi-storage optimization with improved storage constraints and corrected balance plots")
+st.caption("V11: source-load-storage optimization with flexible demand response")
 
 
 # =========================================================
@@ -82,12 +82,6 @@ def calculate_crf(discount_rate_percent, service_life_years):
 
 
 def get_power_per_energy_ratio(storage_ratio):
-    """
-    将界面中的 Storage Ratio 转换为 P/E 比例。
-    与前序版本保持一致：
-    - ratio <= 1 时，P = E * ratio
-    - ratio > 1 时，P = E / ratio
-    """
     ratio = max(float(storage_ratio), 1e-9)
     if ratio <= 1:
         return ratio
@@ -320,7 +314,7 @@ def get_selected_storage_units(storage_selected, storage_df, capex_df, service_l
 
 
 # =========================================================
-# 6. V10.1 第一阶段：多储能容量规划优化 + 年化投资成本 + 储能合理性约束
+# 6. 第一阶段：容量规划优化 + 多储能 + 柔性负荷
 # =========================================================
 
 def solve_capacity_planning_optimization(
@@ -341,7 +335,12 @@ def solve_capacity_planning_optimization(
     optimize_capacity,
     soc_min_percent,
     soc_max_percent,
-    terminal_soc_percent
+    terminal_soc_percent,
+    enable_flexible_load,
+    shiftable_load_ratio,
+    curtailable_load_ratio,
+    load_shifting_cost,
+    load_curtailment_cost
 ):
     H = len(planning_profiles)
     S = len(storage_units)
@@ -350,6 +349,9 @@ def solve_capacity_planning_optimization(
     soc_min = max(float(soc_min_percent), 0.0) / 100
     soc_max = min(max(float(soc_max_percent), soc_min_percent), 100.0) / 100
     terminal_soc = min(max(float(terminal_soc_percent), soc_min_percent), soc_max_percent) / 100
+
+    shift_ratio = max(float(shiftable_load_ratio), 0.0) / 100 if enable_flexible_load else 0.0
+    curtail_ratio = max(float(curtailable_load_ratio), 0.0) / 100 if enable_flexible_load else 0.0
 
     crf = calculate_crf(discount_rate_percent, service_life)
     fixed_om_rate = max(float(fixed_om_rate_percent), 0.0) / 100
@@ -385,25 +387,24 @@ def solve_capacity_planning_optimization(
         inv_power_idx[s] = offset
         offset += 1
 
-    idx_solar = slice(offset, offset + H)
-    idx_wind = slice(offset + H, offset + 2 * H)
-    idx_gas = slice(offset + 2 * H, offset + 3 * H)
-    idx_import = slice(offset + 3 * H, offset + 4 * H)
-    idx_export = slice(offset + 4 * H, offset + 5 * H)
-    idx_excess = slice(offset + 5 * H, offset + 6 * H)
-    idx_unmet = slice(offset + 6 * H, offset + 7 * H)
-    offset = offset + 7 * H
+    idx_solar = slice(offset, offset + H); offset += H
+    idx_wind = slice(offset, offset + H); offset += H
+    idx_gas = slice(offset, offset + H); offset += H
+    idx_import = slice(offset, offset + H); offset += H
+    idx_export = slice(offset, offset + H); offset += H
+    idx_excess = slice(offset, offset + H); offset += H
+    idx_unmet = slice(offset, offset + H); offset += H
+    idx_shift_in = slice(offset, offset + H); offset += H
+    idx_shift_out = slice(offset, offset + H); offset += H
+    idx_curtail = slice(offset, offset + H); offset += H
 
     charge_idx = {}
     discharge_idx = {}
     soc_idx = {}
     for s in range(S):
-        charge_idx[s] = slice(offset, offset + H)
-        offset += H
-        discharge_idx[s] = slice(offset, offset + H)
-        offset += H
-        soc_idx[s] = slice(offset, offset + H)
-        offset += H
+        charge_idx[s] = slice(offset, offset + H); offset += H
+        discharge_idx[s] = slice(offset, offset + H); offset += H
+        soc_idx[s] = slice(offset, offset + H); offset += H
 
     n_var = offset
     c = np.zeros(n_var)
@@ -421,6 +422,11 @@ def solve_capacity_planning_optimization(
     c[idx_excess] = 20.0 * annual_scale
     c[idx_unmet] = 100000.0 * annual_scale
 
+    # Shift_in 和 Shift_out 表示同一批可转移电量的两个方向，所以各承担一半转移补偿成本。
+    c[idx_shift_in] = 0.5 * float(load_shifting_cost) * annual_scale
+    c[idx_shift_out] = 0.5 * float(load_shifting_cost) * annual_scale
+    c[idx_curtail] = float(load_curtailment_cost) * annual_scale
+
     for s, unit in enumerate(storage_units):
         c[charge_idx[s]] = unit["variable_cost"] * annual_scale
         c[discharge_idx[s]] = unit["variable_cost"] * annual_scale
@@ -433,35 +439,32 @@ def solve_capacity_planning_optimization(
         bounds.append((0, unit["max_energy_invest"] if optimize_capacity else 0.0))
         bounds.append((0, unit["max_power_invest"] if optimize_capacity else 0.0))
 
-    for _ in range(H):
-        bounds.append((0, None))
-    for _ in range(H):
-        bounds.append((0, None))
-    for _ in range(H):
-        bounds.append((0, gas_capacity))
-    for _ in range(H):
-        bounds.append((0, import_export_capacity))
-    for _ in range(H):
-        bounds.append((0, import_export_capacity))
-    for _ in range(H):
-        bounds.append((0, None))
-    for _ in range(H):
-        bounds.append((0, None))
+    for _ in range(H): bounds.append((0, None))  # Solar
+    for _ in range(H): bounds.append((0, None))  # Wind
+    for _ in range(H): bounds.append((0, gas_capacity))
+    for _ in range(H): bounds.append((0, import_export_capacity))
+    for _ in range(H): bounds.append((0, import_export_capacity))
+    for _ in range(H): bounds.append((0, None))  # Excess
+    for _ in range(H): bounds.append((0, None))  # Unmet
+
+    demand_values = planning_profiles["Demand"].values
+    for t in range(H): bounds.append((0, shift_ratio * demand_values[t]))  # Shift in
+    for t in range(H): bounds.append((0, shift_ratio * demand_values[t]))  # Shift out
+    for t in range(H): bounds.append((0, curtail_ratio * demand_values[t]))  # Curtail
 
     for _ in range(S):
-        for _ in range(H):
-            bounds.append((0, None))
-        for _ in range(H):
-            bounds.append((0, None))
-        for _ in range(H):
-            bounds.append((0, None))
+        for _ in range(H): bounds.append((0, None))  # Charge
+        for _ in range(H): bounds.append((0, None))  # Discharge
+        for _ in range(H): bounds.append((0, None))  # SOC, planning SOC bounds are enforced by inequalities
 
     eq_rows = []
     eq_b = []
     ub_rows = []
     ub_b = []
 
-    # 电力平衡
+    # 电力平衡：
+    # Solar + Wind + Gas + Import + Discharge + Shift_out + Curtail + Unmet
+    # = Demand + Charge + Export + Excess + Shift_in
     for t in range(H):
         entries = [
             (idx_solar.start + t, 1),
@@ -469,8 +472,11 @@ def solve_capacity_planning_optimization(
             (idx_gas.start + t, 1),
             (idx_import.start + t, 1),
             (idx_unmet.start + t, 1),
+            (idx_shift_out.start + t, 1),
+            (idx_curtail.start + t, 1),
             (idx_export.start + t, -1),
-            (idx_excess.start + t, -1)
+            (idx_excess.start + t, -1),
+            (idx_shift_in.start + t, -1)
         ]
         for s in range(S):
             entries.append((discharge_idx[s].start + t, 1))
@@ -478,7 +484,15 @@ def solve_capacity_planning_optimization(
         eq_rows.append(entries)
         eq_b.append(planning_profiles["Demand"].iloc[t])
 
-    # 各储能 SOC 动态 + 末端 SOC 约束
+    # 可转移负荷能量守恒：总转入 = 总转出
+    entries = []
+    for t in range(H):
+        entries.append((idx_shift_in.start + t, 1))
+        entries.append((idx_shift_out.start + t, -1))
+    eq_rows.append(entries)
+    eq_b.append(0.0)
+
+    # 储能 SOC 动态 + 规划阶段终端 SOC 等式约束
     for s, unit in enumerate(storage_units):
         eta = unit["efficiency"]
         loss = unit["loss"]
@@ -499,7 +513,6 @@ def solve_capacity_planning_optimization(
             eq_rows.append(entries)
             eq_b.append(b_value)
 
-        # 规划阶段终端SOC等于设置值，避免规划阶段透支储能
         entries = [
             (soc_idx[s].start + H - 1, 1),
             (inv_energy_idx[s], -terminal_soc)
@@ -523,30 +536,23 @@ def solve_capacity_planning_optimization(
         existing_power = unit["existing_power"]
         p_over_e = unit["power_per_energy"]
 
-        # 功率/容量比例约束：existing_power + inv_power <= p/e * (existing_energy + inv_energy)
-        # 即：inv_power - p/e * inv_energy <= p/e * existing_energy - existing_power
+        # existing_power + inv_power <= p/e * (existing_energy + inv_energy)
         ub_rows.append([(inv_power_idx[s], 1), (inv_energy_idx[s], -p_over_e)])
         ub_b.append(p_over_e * existing_energy - existing_power)
 
         for t in range(H):
-            # Charge <= existing_power + invest_power
             ub_rows.append([(charge_idx[s].start + t, 1), (inv_power_idx[s], -1)])
             ub_b.append(existing_power)
 
-            # Discharge <= existing_power + invest_power
             ub_rows.append([(discharge_idx[s].start + t, 1), (inv_power_idx[s], -1)])
             ub_b.append(existing_power)
 
-            # SOC <= soc_max * (existing_energy + invest_energy)
             ub_rows.append([(soc_idx[s].start + t, 1), (inv_energy_idx[s], -soc_max)])
             ub_b.append(soc_max * existing_energy)
 
-            # SOC >= soc_min * (existing_energy + invest_energy)
-            # -SOC + soc_min * invest_energy <= -soc_min * existing_energy
             ub_rows.append([(soc_idx[s].start + t, -1), (inv_energy_idx[s], soc_min)])
             ub_b.append(-soc_min * existing_energy)
 
-    # RPS约束
     if rps_constraint:
         r = min_res_share / 100
         entries = []
@@ -557,7 +563,6 @@ def solve_capacity_planning_optimization(
         ub_rows.append(entries)
         ub_b.append(0)
 
-    # CO2约束
     if co2_constraint:
         entries = []
         for t in range(H):
@@ -565,7 +570,6 @@ def solve_capacity_planning_optimization(
         ub_rows.append(entries)
         ub_b.append(max_co2 * H / 8760)
 
-    # CEEP约束
     if ceep_constraint:
         entries = []
         for t in range(H):
@@ -600,7 +604,10 @@ def solve_capacity_planning_optimization(
         "Import": x[idx_import],
         "Export": x[idx_export],
         "Excess": x[idx_excess],
-        "Unmet": x[idx_unmet]
+        "Unmet": x[idx_unmet],
+        "Shift in": x[idx_shift_in],
+        "Shift out": x[idx_shift_out],
+        "Curtailment": x[idx_curtail]
     })
 
     total_charge = np.zeros(H)
@@ -629,6 +636,13 @@ def solve_capacity_planning_optimization(
     planning_dispatch["Storage charge"] = total_charge
     planning_dispatch["Storage discharge"] = total_discharge
     planning_dispatch["SOC"] = total_soc
+    planning_dispatch["Adjusted demand"] = (
+        planning_dispatch["Demand"]
+        + planning_dispatch["Shift in"]
+        - planning_dispatch["Shift out"]
+        - planning_dispatch["Curtailment"]
+    )
+    planning_dispatch["Served demand"] = planning_dispatch["Adjusted demand"] - planning_dispatch["Unmet"]
     planning_dispatch["Net supply"] = (
         planning_dispatch["Solar"]
         + planning_dispatch["Wind"]
@@ -639,7 +653,7 @@ def solve_capacity_planning_optimization(
         - planning_dispatch["Export"]
         - planning_dispatch["Excess"]
     )
-    planning_dispatch["Served demand"] = planning_dispatch["Demand"] - planning_dispatch["Unmet"]
+    planning_dispatch["Balance error"] = planning_dispatch["Net supply"] - planning_dispatch["Served demand"]
 
     solar_invest = float(x[idx_inv_solar])
     wind_invest = float(x[idx_inv_wind])
@@ -671,12 +685,18 @@ def solve_capacity_planning_optimization(
     total_annual_cost = float(result.fun)
     estimated_operating_cost = total_annual_cost - investment_annualized_cost - fixed_om_cost
 
+    flexible_load_cost = (
+        planning_dispatch["Shift in"].sum() * 0.5 * float(load_shifting_cost)
+        + planning_dispatch["Shift out"].sum() * 0.5 * float(load_shifting_cost)
+        + planning_dispatch["Curtailment"].sum() * float(load_curtailment_cost)
+    ) * annual_scale
+
     planning_result = {
         "solar_invest": solar_invest,
         "wind_invest": wind_invest,
         "storage_investments": storage_investments,
         "planning_objective": total_annual_cost,
-        "planning_status": "V10.1 annualized-cost capacity planning solved successfully.",
+        "planning_status": "V11 source-load-storage capacity planning with flexible load solved successfully.",
         "planning_horizon_hours": H,
         "annual_scale": annual_scale,
         "gas_capacity": gas_capacity,
@@ -691,14 +711,15 @@ def solve_capacity_planning_optimization(
         "solar_annualized_capex": solar_invest * solar_capex_eur_per_mw * crf,
         "solar_fixed_om": solar_invest * solar_capex_eur_per_mw * fixed_om_rate,
         "wind_annualized_capex": wind_invest * wind_capex_eur_per_mw * crf,
-        "wind_fixed_om": wind_invest * wind_capex_eur_per_mw * fixed_om_rate
+        "wind_fixed_om": wind_invest * wind_capex_eur_per_mw * fixed_om_rate,
+        "flexible_load_cost": flexible_load_cost
     }
 
     return planning_result, planning_dispatch
 
 
 # =========================================================
-# 7. 第二阶段：多储能 48 小时调度优化 + SOC合理性约束
+# 7. 第二阶段：多储能 48h 调度优化 + 柔性负荷
 # =========================================================
 
 def solve_linear_dispatch_multi_storage(
@@ -719,7 +740,12 @@ def solve_linear_dispatch_multi_storage(
     initial_socs,
     soc_min_percent,
     soc_max_percent,
-    terminal_soc_percent
+    terminal_soc_percent,
+    enable_flexible_load,
+    shiftable_load_ratio,
+    curtailable_load_ratio,
+    load_shifting_cost,
+    load_curtailment_cost
 ):
     T = len(profiles)
     S = len(storage_units)
@@ -728,32 +754,28 @@ def solve_linear_dispatch_multi_storage(
     soc_max = min(max(float(soc_max_percent), soc_min_percent), 100.0) / 100
     terminal_soc = min(max(float(terminal_soc_percent), soc_min_percent), soc_max_percent) / 100
 
+    shift_ratio = max(float(shiftable_load_ratio), 0.0) / 100 if enable_flexible_load else 0.0
+    curtail_ratio = max(float(curtailable_load_ratio), 0.0) / 100 if enable_flexible_load else 0.0
+
     offset = 0
-    idx_solar = slice(offset, offset + T)
-    offset += T
-    idx_wind = slice(offset, offset + T)
-    offset += T
-    idx_gas = slice(offset, offset + T)
-    offset += T
-    idx_import = slice(offset, offset + T)
-    offset += T
-    idx_export = slice(offset, offset + T)
-    offset += T
-    idx_excess = slice(offset, offset + T)
-    offset += T
-    idx_unmet = slice(offset, offset + T)
-    offset += T
+    idx_solar = slice(offset, offset + T); offset += T
+    idx_wind = slice(offset, offset + T); offset += T
+    idx_gas = slice(offset, offset + T); offset += T
+    idx_import = slice(offset, offset + T); offset += T
+    idx_export = slice(offset, offset + T); offset += T
+    idx_excess = slice(offset, offset + T); offset += T
+    idx_unmet = slice(offset, offset + T); offset += T
+    idx_shift_in = slice(offset, offset + T); offset += T
+    idx_shift_out = slice(offset, offset + T); offset += T
+    idx_curtail = slice(offset, offset + T); offset += T
 
     charge_idx = {}
     discharge_idx = {}
     soc_idx = {}
     for s in range(S):
-        charge_idx[s] = slice(offset, offset + T)
-        offset += T
-        discharge_idx[s] = slice(offset, offset + T)
-        offset += T
-        soc_idx[s] = slice(offset, offset + T)
-        offset += T
+        charge_idx[s] = slice(offset, offset + T); offset += T
+        discharge_idx[s] = slice(offset, offset + T); offset += T
+        soc_idx[s] = slice(offset, offset + T); offset += T
 
     n_var = offset
     c = np.zeros(n_var)
@@ -763,45 +785,42 @@ def solve_linear_dispatch_multi_storage(
     c[idx_export] = -0.2 * profiles["Export price"].values
     c[idx_excess] = 20.0
     c[idx_unmet] = 100000.0
+    c[idx_shift_in] = 0.5 * float(load_shifting_cost)
+    c[idx_shift_out] = 0.5 * float(load_shifting_cost)
+    c[idx_curtail] = float(load_curtailment_cost)
 
     for s, unit in enumerate(storage_units):
         c[charge_idx[s]] = unit["variable_cost"]
         c[discharge_idx[s]] = unit["variable_cost"]
 
     bounds = []
-    for t in range(T):
-        bounds.append((0, solar_capacity * profiles["Solar CF"].iloc[t]))
-    for t in range(T):
-        bounds.append((0, wind_capacity * profiles["Wind CF"].iloc[t]))
-    for _ in range(T):
-        bounds.append((0, gas_capacity))
-    for _ in range(T):
-        bounds.append((0, import_export_capacity))
-    for _ in range(T):
-        bounds.append((0, import_export_capacity))
-    for _ in range(T):
-        bounds.append((0, None))
-    for _ in range(T):
-        bounds.append((0, None))
+    for t in range(T): bounds.append((0, solar_capacity * profiles["Solar CF"].iloc[t]))
+    for t in range(T): bounds.append((0, wind_capacity * profiles["Wind CF"].iloc[t]))
+    for _ in range(T): bounds.append((0, gas_capacity))
+    for _ in range(T): bounds.append((0, import_export_capacity))
+    for _ in range(T): bounds.append((0, import_export_capacity))
+    for _ in range(T): bounds.append((0, None))  # Excess
+    for _ in range(T): bounds.append((0, None))  # Unmet
+
+    demand_values = profiles["Demand"].values
+    for t in range(T): bounds.append((0, shift_ratio * demand_values[t]))
+    for t in range(T): bounds.append((0, shift_ratio * demand_values[t]))
+    for t in range(T): bounds.append((0, curtail_ratio * demand_values[t]))
 
     for unit in storage_units:
         energy_capacity = max(unit["final_energy"], 0.0)
         power_capacity = max(unit["final_power"], 0.0)
         soc_lower = soc_min * energy_capacity
         soc_upper = soc_max * energy_capacity
-        for _ in range(T):
-            bounds.append((0, power_capacity))
-        for _ in range(T):
-            bounds.append((0, power_capacity))
-        for _ in range(T):
-            bounds.append((soc_lower, soc_upper))
+        for _ in range(T): bounds.append((0, power_capacity))
+        for _ in range(T): bounds.append((0, power_capacity))
+        for _ in range(T): bounds.append((soc_lower, soc_upper))
 
     eq_rows = []
     eq_b = []
     ub_rows = []
     ub_b = []
 
-    # 电力平衡
     for t in range(T):
         entries = [
             (idx_solar.start + t, 1),
@@ -809,8 +828,11 @@ def solve_linear_dispatch_multi_storage(
             (idx_gas.start + t, 1),
             (idx_import.start + t, 1),
             (idx_unmet.start + t, 1),
+            (idx_shift_out.start + t, 1),
+            (idx_curtail.start + t, 1),
             (idx_export.start + t, -1),
-            (idx_excess.start + t, -1)
+            (idx_excess.start + t, -1),
+            (idx_shift_in.start + t, -1)
         ]
         for s in range(S):
             entries.append((discharge_idx[s].start + t, 1))
@@ -818,7 +840,21 @@ def solve_linear_dispatch_multi_storage(
         eq_rows.append(entries)
         eq_b.append(profiles["Demand"].iloc[t])
 
-    # SOC动态 + 滚动窗口末端SOC保留约束
+    # 可转移负荷守恒。为了滚动调度的可执行性，前24小时和后24小时分别守恒。
+    if enable_flexible_load and T >= 48:
+        ranges = [(0, 24), (24, T)]
+    else:
+        ranges = [(0, T)]
+
+    for start, end in ranges:
+        entries = []
+        for t in range(start, end):
+            entries.append((idx_shift_in.start + t, 1))
+            entries.append((idx_shift_out.start + t, -1))
+        eq_rows.append(entries)
+        eq_b.append(0.0)
+
+    # SOC动态 + 窗口末端SOC保留
     for s, unit in enumerate(storage_units):
         eta = unit["efficiency"]
         loss = unit["loss"]
@@ -840,8 +876,6 @@ def solve_linear_dispatch_multi_storage(
             eq_rows.append(entries)
             eq_b.append(b_value)
 
-        # 末端SOC下限：SOC[T-1] >= terminal_soc * final_energy
-        # -SOC[T-1] <= -terminal_soc * final_energy
         ub_rows.append([(soc_idx[s].start + T - 1, -1)])
         ub_b.append(-terminal_soc * final_energy)
 
@@ -896,7 +930,10 @@ def solve_linear_dispatch_multi_storage(
         "Import": x[idx_import],
         "Export": x[idx_export],
         "Excess": x[idx_excess],
-        "Unmet": x[idx_unmet]
+        "Unmet": x[idx_unmet],
+        "Shift in": x[idx_shift_in],
+        "Shift out": x[idx_shift_out],
+        "Curtailment": x[idx_curtail]
     })
 
     total_charge = np.zeros(T)
@@ -920,6 +957,13 @@ def solve_linear_dispatch_multi_storage(
     dispatch_df["Storage charge"] = total_charge
     dispatch_df["Storage discharge"] = total_discharge
     dispatch_df["SOC"] = total_soc
+    dispatch_df["Adjusted demand"] = (
+        dispatch_df["Demand"]
+        + dispatch_df["Shift in"]
+        - dispatch_df["Shift out"]
+        - dispatch_df["Curtailment"]
+    )
+    dispatch_df["Served demand"] = dispatch_df["Adjusted demand"] - dispatch_df["Unmet"]
     dispatch_df["Net supply"] = (
         dispatch_df["Solar"]
         + dispatch_df["Wind"]
@@ -930,7 +974,6 @@ def solve_linear_dispatch_multi_storage(
         - dispatch_df["Export"]
         - dispatch_df["Excess"]
     )
-    dispatch_df["Served demand"] = dispatch_df["Demand"] - dispatch_df["Unmet"]
     dispatch_df["Balance error"] = dispatch_df["Net supply"] - dispatch_df["Served demand"]
 
     return dispatch_df, result.fun
@@ -958,7 +1001,12 @@ def solve_rolling_dispatch_multi_storage(
     max_ceep,
     soc_min_percent,
     soc_max_percent,
-    terminal_soc_percent
+    terminal_soc_percent,
+    enable_flexible_load,
+    shiftable_load_ratio,
+    curtailable_load_ratio,
+    load_shifting_cost,
+    load_curtailment_cost
 ):
     all_saved_results = []
     rolling_logs = []
@@ -997,7 +1045,12 @@ def solve_rolling_dispatch_multi_storage(
             initial_socs=current_socs,
             soc_min_percent=soc_min_percent,
             soc_max_percent=soc_max_percent,
-            terminal_soc_percent=terminal_soc_percent
+            terminal_soc_percent=terminal_soc_percent,
+            enable_flexible_load=enable_flexible_load,
+            shiftable_load_ratio=shiftable_load_ratio,
+            curtailable_load_ratio=curtailable_load_ratio,
+            load_shifting_cost=load_shifting_cost,
+            load_curtailment_cost=load_curtailment_cost
         )
 
         if dispatch_48h is None:
@@ -1014,7 +1067,10 @@ def solve_rolling_dispatch_multi_storage(
             "Window end period": int(real_next_24h["Period"].iloc[-1]),
             "Saved periods": "first 24 hours",
             "Objective value of 48h window": objective_value,
-            "Max absolute balance error [MW]": float(np.abs(saved_24h["Balance error"]).max())
+            "Max absolute balance error [MW]": float(np.abs(saved_24h["Balance error"]).max()),
+            "Shift in saved 24h [MWh]": float(saved_24h["Shift in"].sum()),
+            "Shift out saved 24h [MWh]": float(saved_24h["Shift out"].sum()),
+            "Curtailment saved 24h [MWh]": float(saved_24h["Curtailment"].sum())
         }
 
         for unit in storage_units:
@@ -1094,56 +1150,75 @@ def create_result_figures(result_df, investment_df, storage_units, planning_disp
     ax6.legend()
     figures["storage_soc_by_technology.png"] = fig_to_bytes(fig6)
 
-    # V10.1 修正图：净供给与负荷对比，不再用总发电侧供给误导平衡关系
     fig7, ax7 = plt.subplots(figsize=(10, 4))
-    ax7.plot(result_df["Period"], result_df["Demand"], label="Demand")
-    ax7.plot(result_df["Period"], result_df["Net supply"], label="Net supply")
-    ax7.plot(result_df["Period"], result_df["Served demand"], label="Served demand")
+    ax7.plot(result_df["Period"], result_df["Demand"], label="Original demand")
+    ax7.plot(result_df["Period"], result_df["Adjusted demand"], label="Adjusted demand")
     ax7.set_xlabel("Period")
     ax7.set_ylabel("Power [MW]")
-    ax7.set_title("Demand and net supply balance")
+    ax7.set_title("Original demand vs adjusted demand")
     ax7.legend()
-    figures["demand_net_supply_balance.png"] = fig_to_bytes(fig7)
+    figures["original_vs_adjusted_demand.png"] = fig_to_bytes(fig7)
 
     fig8, ax8 = plt.subplots(figsize=(10, 4))
-    ax8.plot(result_df["Period"], result_df["Balance error"], label="Balance error")
+    ax8.plot(result_df["Period"], result_df["Shift in"], label="Shift in")
+    ax8.plot(result_df["Period"], -result_df["Shift out"], label="Shift out")
+    ax8.plot(result_df["Period"], -result_df["Curtailment"], label="Curtailment")
+    ax8.axhline(0, linewidth=0.8)
     ax8.set_xlabel("Period")
-    ax8.set_ylabel("MW")
-    ax8.set_title("Power balance error")
+    ax8.set_ylabel("Power [MW]")
+    ax8.set_title("Flexible load response")
     ax8.legend()
-    figures["power_balance_error.png"] = fig_to_bytes(fig8)
+    figures["flexible_load_response.png"] = fig_to_bytes(fig8)
 
     fig9, ax9 = plt.subplots(figsize=(10, 4))
-    ax9.plot(result_df["Period"], result_df["Excess"], label="Excess electricity")
-    ax9.plot(result_df["Period"], result_df["Unmet"], label="Unmet demand")
+    ax9.plot(result_df["Period"], result_df["Demand"], label="Original demand")
+    ax9.plot(result_df["Period"], result_df["Net supply"], label="Net supply")
+    ax9.plot(result_df["Period"], result_df["Served demand"], label="Served adjusted demand")
     ax9.set_xlabel("Period")
-    ax9.set_ylabel("Energy [MWh]")
-    ax9.set_title("Excess electricity and unmet demand")
+    ax9.set_ylabel("Power [MW]")
+    ax9.set_title("Demand and net supply balance")
     ax9.legend()
-    figures["excess_unmet.png"] = fig_to_bytes(fig9)
+    figures["demand_net_supply_balance.png"] = fig_to_bytes(fig9)
+
+    fig10, ax10 = plt.subplots(figsize=(10, 4))
+    ax10.plot(result_df["Period"], result_df["Balance error"], label="Balance error")
+    ax10.set_xlabel("Period")
+    ax10.set_ylabel("MW")
+    ax10.set_title("Power balance error")
+    ax10.legend()
+    figures["power_balance_error.png"] = fig_to_bytes(fig10)
+
+    fig11, ax11 = plt.subplots(figsize=(10, 4))
+    ax11.plot(result_df["Period"], result_df["Excess"], label="Excess electricity")
+    ax11.plot(result_df["Period"], result_df["Unmet"], label="Unmet demand")
+    ax11.set_xlabel("Period")
+    ax11.set_ylabel("Energy [MWh]")
+    ax11.set_title("Excess electricity and unmet demand")
+    ax11.legend()
+    figures["excess_unmet.png"] = fig_to_bytes(fig11)
 
     if cost_breakdown_df is not None and not cost_breakdown_df.empty:
-        fig10, ax10 = plt.subplots(figsize=(8, 4))
+        fig12, ax12 = plt.subplots(figsize=(8, 4))
         plot_df = cost_breakdown_df.copy()
         plot_df = plot_df[plot_df["Value [EUR/year]"].abs() > 1e-6]
-        ax10.bar(plot_df["Cost item"], plot_df["Value [EUR/year]"])
-        ax10.set_ylabel("EUR/year")
-        ax10.set_title("Annual cost breakdown")
-        ax10.tick_params(axis="x", rotation=30)
-        figures["annual_cost_breakdown.png"] = fig_to_bytes(fig10)
+        ax12.bar(plot_df["Cost item"], plot_df["Value [EUR/year]"])
+        ax12.set_ylabel("EUR/year")
+        ax12.set_title("Annual cost breakdown")
+        ax12.tick_params(axis="x", rotation=30)
+        figures["annual_cost_breakdown.png"] = fig_to_bytes(fig12)
 
     if planning_dispatch is not None and not planning_dispatch.empty:
         sample = planning_dispatch.iloc[:min(168, len(planning_dispatch))]
-        fig11, ax11 = plt.subplots(figsize=(10, 4))
-        ax11.plot(sample["Period"], sample["Solar"], label="Solar")
-        ax11.plot(sample["Period"], sample["Wind"], label="Wind")
-        ax11.plot(sample["Period"], sample["Gas"], label="Gas")
-        ax11.plot(sample["Period"], sample["Import"], label="Import")
-        ax11.set_xlabel("Period")
-        ax11.set_ylabel("Power [MW]")
-        ax11.set_title("Capacity planning dispatch preview")
-        ax11.legend()
-        figures["capacity_planning_dispatch_preview.png"] = fig_to_bytes(fig11)
+        fig13, ax13 = plt.subplots(figsize=(10, 4))
+        ax13.plot(sample["Period"], sample["Solar"], label="Solar")
+        ax13.plot(sample["Period"], sample["Wind"], label="Wind")
+        ax13.plot(sample["Period"], sample["Gas"], label="Gas")
+        ax13.plot(sample["Period"], sample["Import"], label="Import")
+        ax13.set_xlabel("Period")
+        ax13.set_ylabel("Power [MW]")
+        ax13.set_title("Capacity planning dispatch preview")
+        ax13.legend()
+        figures["capacity_planning_dispatch_preview.png"] = fig_to_bytes(fig13)
 
     return figures
 
@@ -1185,6 +1260,44 @@ with left:
     for name in storage_names:
         storage_selected[name] = st.checkbox(name, value=True if name == "Li-ion storage" else select_all_storage)
         st.checkbox(f"Use ratio for {name}", value=use_all_ratios, key=f"ratio_{name}")
+
+    st.markdown("## Demand Response / Flexible Load:")
+
+    enable_flexible_load = st.checkbox(
+        "Enable flexible load",
+        value=True,
+        help="Allow shiftable and curtailable load to participate in optimization."
+    )
+
+    shiftable_load_ratio = st.number_input(
+        "Shiftable load ratio [%]",
+        value=20.0,
+        min_value=0.0,
+        max_value=80.0,
+        help="Maximum share of hourly demand that can be shifted in or out."
+    )
+
+    curtailable_load_ratio = st.number_input(
+        "Curtailable load ratio [%]",
+        value=5.0,
+        min_value=0.0,
+        max_value=50.0,
+        help="Maximum share of hourly demand that can be curtailed."
+    )
+
+    load_shifting_cost = st.number_input(
+        "Load shifting cost [EUR/MWh]",
+        value=20.0,
+        min_value=0.0,
+        help="Compensation cost for shifting flexible load."
+    )
+
+    load_curtailment_cost = st.number_input(
+        "Load curtailment cost [EUR/MWh]",
+        value=500.0,
+        min_value=0.0,
+        help="Compensation cost for curtailing load. It should be lower than unmet demand penalty but higher than normal operation cost."
+    )
 
     st.markdown("## Model Parameters:")
 
@@ -1246,7 +1359,7 @@ with left:
         min_value=1,
         max_value=30,
         value=30,
-        help="V10.1 focuses on a 30-day rolling horizon for stable cloud deployment."
+        help="V11 focuses on a 30-day rolling horizon for stable cloud deployment."
     )
 
     planning_hours = st.number_input(
@@ -1363,6 +1476,8 @@ if start:
     if not (soc_min_percent <= terminal_soc_percent <= soc_max_percent):
         st.error("Terminal SOC requirement must be between Minimum SOC and Maximum SOC.")
         st.stop()
+    if load_curtailment_cost >= 100000:
+        st.warning("Load curtailment cost is close to unmet demand penalty. Curtailment may rarely be used.")
 
     crf_value = calculate_crf(discount_rate, service_life)
 
@@ -1398,7 +1513,7 @@ if start:
         st.stop()
 
     # 第一阶段
-    status_text.success("Solving first phase - V10.1 annualized-cost capacity planning optimization")
+    status_text.success("Solving first phase - V11 source-load-storage capacity planning optimization")
     for i in range(0, 25):
         progress_bar.progress(i)
         time.sleep(0.01)
@@ -1423,14 +1538,19 @@ if start:
         optimize_capacity=optimize_capacity,
         soc_min_percent=soc_min_percent,
         soc_max_percent=soc_max_percent,
-        terminal_soc_percent=terminal_soc_percent
+        terminal_soc_percent=terminal_soc_percent,
+        enable_flexible_load=enable_flexible_load,
+        shiftable_load_ratio=shiftable_load_ratio,
+        curtailable_load_ratio=curtailable_load_ratio,
+        load_shifting_cost=load_shifting_cost,
+        load_curtailment_cost=load_curtailment_cost
     )
 
     if planning_result is None:
         status_text.error("MODEL FAILED")
-        st.error("V10.1 capacity planning optimization failed.")
+        st.error("V11 capacity planning optimization failed.")
         st.write("Reason:", planning_dispatch)
-        st.warning("Try reducing Minimum RES share, increasing Import/export capacity, increasing gas capacity, or loosening SOC constraints.")
+        st.warning("Try reducing Minimum RES share, increasing Import/export capacity, increasing gas capacity, or loosening flexible-load/SOC constraints.")
         st.stop()
 
     st.success(planning_result["planning_status"])
@@ -1461,7 +1581,7 @@ if start:
         unit["final_power"] = unit["existing_power"] + inv["power"]
 
     # 第二阶段
-    status_text.info("MODEL RUNNING - Myopic phase with V10.1 multi-storage 48h rolling optimization")
+    status_text.info("MODEL RUNNING - Myopic phase with V11 48h source-load-storage rolling optimization")
 
     result_df, rolling_log_df, optimization_info = solve_rolling_dispatch_multi_storage(
         full_profiles=profiles.iloc[:required_hours].copy(),
@@ -1481,7 +1601,12 @@ if start:
         max_ceep=max_ceep,
         soc_min_percent=soc_min_percent,
         soc_max_percent=soc_max_percent,
-        terminal_soc_percent=terminal_soc_percent
+        terminal_soc_percent=terminal_soc_percent,
+        enable_flexible_load=enable_flexible_load,
+        shiftable_load_ratio=shiftable_load_ratio,
+        curtailable_load_ratio=curtailable_load_ratio,
+        load_shifting_cost=load_shifting_cost,
+        load_curtailment_cost=load_curtailment_cost
     )
 
     for i in range(45, 101):
@@ -1490,13 +1615,13 @@ if start:
 
     if result_df is None:
         status_text.error("MODEL FAILED")
-        st.error("V10.1 multi-storage 48h rolling linear optimization failed.")
+        st.error("V11 source-load-storage 48h rolling linear optimization failed.")
         st.write("Reason:", optimization_info)
         st.warning("Try loosening SOC constraints, reducing Minimum RES share, increasing Import/export capacity, or increasing gas capacity.")
     else:
         status_text.success("MODEL SOLVED")
         st.success("Progress in myopic phase: 100%")
-        st.success("V10.1 annualized-cost capacity planning and multi-storage 48h rolling dispatch solved successfully.")
+        st.success("V11 source-load-storage capacity planning and flexible-load rolling dispatch solved successfully.")
 
         st.markdown("## Input Summary")
         summary_df = pd.DataFrame({
@@ -1507,6 +1632,11 @@ if start:
                 "CEEP constraint",
                 "Optimize generation capacity",
                 "Restrict investments",
+                "Enable flexible load",
+                "Shiftable load ratio [%]",
+                "Curtailable load ratio [%]",
+                "Load shifting cost [EUR/MWh]",
+                "Load curtailment cost [EUR/MWh]",
                 "Total electricity demand [MWh]",
                 "Service life [years]",
                 "Discount rate [%]",
@@ -1533,6 +1663,11 @@ if start:
                 ceep_constraint,
                 optimize_capacity,
                 restrict_investments,
+                enable_flexible_load,
+                shiftable_load_ratio,
+                curtailable_load_ratio,
+                load_shifting_cost,
+                load_curtailment_cost,
                 total_demand,
                 service_life,
                 discount_rate,
@@ -1572,6 +1707,7 @@ if start:
             ["Annualized investment cost [EUR/year]", planning_result["annualized_investment_cost"]],
             ["Fixed O&M cost [EUR/year]", planning_result["fixed_om_cost"]],
             ["Estimated operating cost [EUR/year]", planning_result["estimated_operating_cost"]],
+            ["Flexible load cost in planning [EUR/year]", planning_result["flexible_load_cost"]],
             ["Capital recovery factor", planning_result["crf"]],
             ["Planning horizon [h]", planning_result["planning_horizon_hours"]],
             ["Annual scale factor", planning_result["annual_scale"]],
@@ -1655,7 +1791,11 @@ if start:
         total_unmet = result_df["Unmet"].sum()
         total_storage_charge = result_df["Storage charge"].sum()
         total_storage_discharge = result_df["Storage discharge"].sum()
+        total_shift_in = result_df["Shift in"].sum()
+        total_shift_out = result_df["Shift out"].sum()
+        total_curtailment = result_df["Curtailment"].sum()
         max_balance_error = float(np.abs(result_df["Balance error"]).max())
+        flexible_load_cost_runtime = total_shift_in * 0.5 * load_shifting_cost + total_shift_out * 0.5 * load_shifting_cost + total_curtailment * load_curtailment_cost
 
         metric_df = pd.DataFrame({
             "Metric": [
@@ -1665,6 +1805,12 @@ if start:
                 "Total export [MWh]",
                 "Total storage charge [MWh]",
                 "Total storage discharge [MWh]",
+                "Total shift-in load [MWh]",
+                "Total shift-out load [MWh]",
+                "Shift energy balance error [MWh]",
+                "Total curtailed load [MWh]",
+                "Curtailment ratio [%]",
+                "Flexible load cost in rolling dispatch [EUR]",
                 "Total excess electricity [MWh]",
                 "Total unmet demand [MWh]",
                 "Unmet demand ratio [%]",
@@ -1679,6 +1825,12 @@ if start:
                 total_export,
                 total_storage_charge,
                 total_storage_discharge,
+                total_shift_in,
+                total_shift_out,
+                total_shift_in - total_shift_out,
+                total_curtailment,
+                total_curtailment / total_demand_value * 100 if total_demand_value > 0 else 0,
+                flexible_load_cost_runtime,
                 total_excess,
                 total_unmet,
                 total_unmet / total_demand_value * 100 if total_demand_value > 0 else 0,
@@ -1690,6 +1842,10 @@ if start:
 
         st.markdown("### Key Indicators")
         st.dataframe(metric_df, use_container_width=True)
+
+        st.markdown("### Flexible Load Results")
+        flexible_df = result_df[["Period", "Demand", "Shift in", "Shift out", "Curtailment", "Adjusted demand", "Served demand"]].copy()
+        st.dataframe(flexible_df.head(48), use_container_width=True)
 
         figures = create_result_figures(
             result_df=result_df,
@@ -1704,6 +1860,8 @@ if start:
             st.image(figures["power_generation.png"], caption="Power generation")
             st.image(figures["generation_and_power_investment.png"], caption="Investments into generation and storage power capacities")
             st.image(figures["storage_energy_investment.png"], caption="Investments into storage energy capacities")
+            st.image(figures["original_vs_adjusted_demand.png"], caption="Original demand vs adjusted demand")
+            st.image(figures["flexible_load_response.png"], caption="Flexible load response")
             st.image(figures["excess_unmet.png"], caption="Excess electricity and unmet demand")
             if "annual_cost_breakdown.png" in figures:
                 st.image(figures["annual_cost_breakdown.png"], caption="Annual cost breakdown")
@@ -1728,6 +1886,7 @@ if start:
             zip_file.writestr("dispatch_results.csv", result_df.to_csv(index=False))
             zip_file.writestr("investment_results.csv", investment_df.to_csv(index=False))
             zip_file.writestr("key_indicators.csv", metric_df.to_csv(index=False))
+            zip_file.writestr("flexible_load_results.csv", flexible_df.to_csv(index=False))
             zip_file.writestr("rolling_log.csv", rolling_log_df.to_csv(index=False))
             for file_name, image_bytes in figures.items():
                 zip_file.writestr(file_name, image_bytes)
